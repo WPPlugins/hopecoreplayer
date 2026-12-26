@@ -1,0 +1,2334 @@
+import tailwindCss from './theme/tailwind.css?inline';
+import { keepScreenAwake } from './utils/wake-lock';
+import type { HopeSourceOption, HopePlayerOptions, HopeQoeMetrics, WatchPartyMessage, CourseProgress, PrivacyConsent, HopeQualityInfo, HopeSubtitleInfo } from './types';
+import type Hls from 'hls.js';
+import { SourceManager, type PlaybackEngineInfo, type StreamAudioTrack } from './hls/SourceManager';
+import { sourceFormat } from './hls/sourceGroups';
+import { ControlBar } from './controls/ControlBar';
+import { LIVE_EDGE_TOLERANCE_SEC } from './controls/SeekBar';
+import { TooltipController } from './controls/Tooltip';
+import { KeyboardController } from './keyboard/KeyboardController';
+import { LoadingSpinner } from './screens/LoadingSpinner';
+import { ErrorScreen } from './screens/ErrorScreen';
+import { isAudioOutputError } from './utils/media-error';
+import { CaptionRenderer } from './subtitles/CaptionRenderer';
+import { MiniProgress } from './controls/MiniProgress';
+import { SeekFeedback } from './controls/SeekFeedback';
+import { ContextMenu } from './controls/ContextMenu';
+import { seekBy } from './utils/seek-by';
+import { durationText } from './utils/duration-text';
+import type { TapGestures } from './plugins/tap-gestures';
+import type { StatsPanel } from './plugins/stats';
+import type { DebugPanel } from './plugins/debug';
+import { ErrorLog } from './debug/ErrorLog';
+import { haptic } from './utils/anim';
+import { injectIconFont } from './icons/injectIconFont';
+import { adoptRootStyle } from './utils/plugin-style';
+import { ChromeController } from './controllers/ChromeController';
+import { CenterPlay } from './controllers/CenterPlay';
+import { TapController } from './controllers/TapController';
+import { FullscreenController } from './controllers/FullscreenController';
+import { CaptionsController, streamTrackLabel, uniqueLabel } from './controllers/CaptionsController';
+import { A11yController } from './controllers/A11yController';
+import { AdsCoordinator } from './controllers/AdsCoordinator';
+import { FeatureRegistry, featureKey, featureOptions, type Feature } from './controllers/FeatureSlot';
+import { SourceController } from './controllers/SourceController';
+import { createPlayerStore, type PlayerStore } from './state/playerState';
+import type { GestureControls } from './plugins/gesture';
+import type { AdsController } from './plugins/ads';
+import type { LoopSection } from './plugins/loop-section';
+import type { AudioStage } from './plugins/audio';
+import type { InViewAutoplay } from './plugins/in-view-autoplay';
+import type { PlaylistRunner } from './plugins/playlist';
+import type { HopeStory } from './plugins/story';
+import { MediaEvents } from './events/MediaEvents';
+import { PlayerState, type HopePlayerStateStore } from './controllers/PlayerState';
+import type { MarkProgress } from './plugins/markers';
+import type { SpriteThumbnails } from './plugins/sprite-thumbnails';
+import type { CountdownScreen } from './plugins/countdown-screen';
+import type { AgeGate } from './plugins/age-gate';
+import type { GeoChecker } from './plugins/geo-checker';
+import type { RedirectScreen } from './plugins/redirect-screen';
+import type { Transcript } from './plugins/transcript';
+import type { Heatmap } from './plugins/heatmap';
+import type { DocumentPip } from './plugins/doc-pip';
+import type { Interactive } from './plugins/interactive';
+import type { Multiview } from './plugins/multiview';
+import type { Share } from './plugins/share';
+import type { Review } from './plugins/review';
+import type { Reconnect } from './plugins/reconnect';
+import type { AudioDescription } from './plugins/audio-description';
+import type { EngagementController } from './plugins/engagement';
+import { getPrivacy, onPrivacyChange, setPrivacyPending, updatePrivacy, type PrivacyState } from './utils/privacy';
+import type { PluginHost } from './plugin-api/PluginHost';
+import type { HopePlugin, PluginEntry, PluginInstanceHandle, PluginLoader } from './plugin-api/types';
+import { globalPluginEntries, onGlobalPluginsChange, registerPlugin } from './plugin-api/registry';
+import type { PlaybackHistory } from './plugins/history';
+import type { QoeTracker } from './plugins/analytics';
+import type { QrResume } from './plugins/qr-resume';
+import type { CastController, CastMedia } from './plugins/cast';
+import type { Dubbing } from './plugins/dubbing';
+import type { LiveWallClock } from './plugins/live';
+import { createLocaleStrings, applyLocale, onLocaleStrings, ensureLocale, isRtl } from './i18n';
+import { PrerollGate } from './plugins/ads/PrerollGate';
+import type { HopeLocaleStrings } from './i18n/types';
+
+const DEFAULT_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const noop = (): void => {};
+/** options.autoHideDelayMs verilmezse kullanılan varsayılan. */
+const DEFAULT_AUTO_HIDE_DELAY_MS = 1200;
+/** Dokunmayla açılan kontroller en az bu kadar (ms) açık kalır — fare süresi (1,2 sn) parmak için çok kısa. */
+/** options.cursorHideDelayMs verilmezse — fare bu kadar kıpırdamazsa imleç gizlenir. */
+const DEFAULT_CURSOR_HIDE_DELAY_MS = 5000;
+/** Basış ile kalkış arasındaki imleç/parmak hareketi bu eşiği aşarsa "tık" değil sürükleme sayılır — toggle tetiklenmez. */
+/** options.skipButtons'ta süre verilmezse. */
+const DEFAULT_SKIP_SECONDS = 10;
+/** options.keyboardSeekStep verilmezse ←/→ ve J/L ile sarma süresi (sn). */
+const DEFAULT_KEYBOARD_SEEK_STEP = 5;
+/** Yayının alternatif ses izleri için ayarlar alt menüsü. */
+const STREAM_AUDIO_SUBMENU_KEY = 'stream-audio';
+/** Paket sürümü — build sırasında package.json'dan gömülür. */
+export const HOPE_PLAYER_VERSION = __HOPE_VERSION__;
+
+/** Cast receiver'ın beklediği MIME türleri (biçim → tür). */
+const CAST_MIME: Record<string, string> = {
+    hls: 'application/x-mpegurl',
+    mp4: 'video/mp4',
+    webm: 'video/webm',
+    mp3: 'audio/mpeg',
+    m4a: 'audio/mp4',
+    aac: 'audio/aac',
+    ogg: 'audio/ogg',
+    wav: 'audio/wav',
+    flac: 'audio/flac',
+};
+
+const TEMPLATE = /* html */ `
+  <div class="video-area">
+    <div class="media-layer">
+      <video part="video" playsinline webkit-playsinline preload="metadata"></video>
+      <div part="ad-layer" class="hp:absolute hp:inset-0 hp:z-10 hp:hidden"></div>
+    </div>
+  </div>
+`;
+
+/** options.aspectRatio → CSS değeri: '21:9' / '21 / 9' → '21 / 9', 2.35 → '2.35'; geçersizse null. */
+function normalizeAspectRatio(value: string | number | undefined): string | null {
+    if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? String(value) : null;
+    if (typeof value !== 'string') return null;
+    const m = value.trim().match(/^(\d+(?:\.\d+)?)\s*(?:[:/]\s*(\d+(?:\.\d+)?))?$/);
+    if (!m || Number(m[1]) <= 0 || (m[2] !== undefined && Number(m[2]) <= 0)) return null;
+    return m[2] !== undefined ? `${m[1]} / ${m[2]}` : m[1]!;
+}
+
+/** SSR'da (Node) HTMLElement yok — import çökmesin diye boş taban. */
+const ElementBase = (typeof HTMLElement === 'undefined' ? class {} : HTMLElement) as typeof HTMLElement;
+
+/** <hope-player> — çekirdek oynatma ve kontroller; plugin'ler ilgili option verilince dinamik import edilir. */
+export class HopePlayerElement extends ElementBase {
+    static get observedAttributes(): string[] {
+        return ['src', 'poster', 'autoplay', 'muted', 'loop', 'theme', 'locale', 'outstream'];
+    }
+
+    private readonly root: ShadowRoot;
+    private readonly videoArea: HTMLDivElement;
+    private readonly videoEl: HTMLVideoElement;
+    private readonly mediaEvents: MediaEvents;
+    /** Oynatma durumu: `get()` anlık görüntü, `subscribe()` değişimler. */
+    readonly state: HopePlayerStateStore;
+    /** Son bildirilen durumlar — olay yalnızca değişince gelir. */
+    private readonly adLayerEl: HTMLDivElement;
+    private readonly chromeEl: HTMLDivElement;
+    private readonly centerPlay: CenterPlay;
+    /** Dokunuş / tık (bkz. controllers/TapController). */
+    private readonly tap: TapController;
+    /** Tam ekran (bkz. controllers/FullscreenController). */
+    private readonly fullscreen: FullscreenController;
+    /** Altyazılar (bkz. controllers/CaptionsController). */
+    private readonly captions: CaptionsController;
+    /** Kaynaklar ve kalite menüsü (bkz. controllers/SourceController). */
+    private readonly source: SourceController;
+    private lastUserInputAt = -Infinity;
+    /** Son 1 sn içinde izleyici bir şeye bastı mı (bildirim animasyonları otomatik oynatmada çıkmasın). */
+    private recentUserInput(): boolean {
+        return performance.now() - this.lastUserInputAt < 1000;
+    }
+    private readonly captionRenderer: CaptionRenderer;
+    /** options.miniProgress açıkken kurulur. */
+    private miniProgress: MiniProgress | null = null;
+    /** Paylaşılan durum (bkz. state/playerState). */
+    private readonly store: PlayerStore = createPlayerStore();
+    /** Kontrollerin görünürlüğü (bkz. controllers/ChromeController). */
+    private readonly chrome: ChromeController;
+
+    private readonly sourceManager: SourceManager;
+    private readonly controlBar: ControlBar;
+    private readonly tooltip: TooltipController;
+    private readonly keyboard: KeyboardController;
+    private readonly loadingSpinner: LoadingSpinner;
+    /** Reklamlar: IMA, preroll kapısı, duraklatma reklamı, tetikleyiciler, sponsorluk, DAI, SCTE-35 (bkz. controllers/AdsCoordinator). */
+    private readonly ads: AdsCoordinator;
+    private readonly errorScreen: ErrorScreen;
+    /** İleri/geri sarmada sağda/solda beliren anlık bildirim. */
+    private readonly seekFeedback: SeekFeedback;
+    private connAbort: AbortController | null = null;
+    private readonly contextMenu: ContextMenu;
+    /** options.contextMenu çözülmüş hali — null = kapalı (tarayıcının kendi menüsü). */
+    private contextMenuConfig: { stats: boolean } | null = { stats: false };
+    /** İlk açılışta yüklenir (plugins/stats). */
+    private statsPanel: StatsPanel | null = null;
+    private debugPanel: DebugPanel | null = null;
+    /** options.debug — sağ tık menüsündeki "Hata ayıklama" girişini açar. */
+    private debugEnabled = false;
+    /** Player'ın tüm hataları (medya, yayın, reklam, altyazı) — her zaman tutulur; bkz. `errorLog`. */
+    private readonly log = new ErrorLog();
+    /** options.tapGestures kuruluysa (plugins/tap-gestures). */
+    private tapGestures: TapGestures | null = null;
+    private audioStage: AudioStage | null = null;
+    /** Seçenekle kurulan tembel özellikler (bkz. controllers/FeatureSlot). */
+    private readonly features = new FeatureRegistry();
+    /** Kalite kilidi (rewardedUnlock eklentisi) — kilitliyse yüksek kaliteler menüde kilitli, HLS'te üst sınır var. */
+    private qualityGate: { isLocked(height: number | null): boolean; requestUnlock(): void } | null = null;
+    private readonly rewardedUnlock = this.features.slot<import('./plugins/rewarded').RewardedUnlock>();
+    /** options.audio — kapak + plak sahnesi, kontroller hep görünür, tam ekran yok. */
+    private audioMode = false;
+    private readonly gesture = this.features.slot<GestureControls>();
+    private readonly outstream = this.features.slot<import('./plugins/outstream').OutstreamController>();
+    private readonly loopSection = this.features.slot<LoopSection>();
+    private readonly inViewAutoplay = this.features.slot<InViewAutoplay>();
+    private readonly sticky = this.features.slot<Feature>();
+    private readonly playlistRunner = this.features.slot<PlaylistRunner>();
+    private readonly hopeStory = this.features.slot<HopeStory>();
+    private readonly markProgress = this.features.slot<MarkProgress>();
+    private readonly segments = this.features.slot<Feature>();
+    private readonly spriteThumbnails = this.features.slot<SpriteThumbnails>();
+    private countdownScreen: CountdownScreen | null = null;
+    private ageGate: AgeGate | null = null;
+    private geoChecker: GeoChecker | null = null;
+    private readonly redirectScreen = this.features.slot<RedirectScreen>();
+    private readonly transcript = this.features.slot<Transcript>(true);
+    private readonly heatmap = this.features.slot<Heatmap>(true);
+    private docPip: DocumentPip | null = null;
+    private docPipOptions: import('./types').DocumentPipOptions | null = null;
+    private readonly interactive = this.features.slot<Interactive>(true);
+    private readonly multiview = this.features.slot<Multiview>(true);
+    private readonly share = this.features.slot<Share>(true);
+    private readonly review = this.features.slot<Review>(true);
+    private reconnect: Reconnect | null = null;
+    private reconnectOpts: import('./types').ReconnectOptions | null = {};
+    private reconnectLoading = false;
+    private readonly audioDescription = this.features.slot<AudioDescription>(true);
+    private privacyKey = '';
+    private offPrivacy: (() => void) | null = null;
+    private disconnectCmp: (() => void) | null = null;
+    /** 1.8 eklentileri (ödeme duvarı, klip, eğitim modu…) — biri açılınca indirilir. */
+    private engagement: EngagementController | null = null;
+    /** Eklentileri çalıştıran taraf — yalnızca bir eklenti kullanılınca indirilir (plugin-api/PluginHost). */
+    private pluginHost: PluginHost | null = null;
+    /** Seçenekler uygulanırken eklenti senkronu bitince çözülür (reklam tag dönüşümü bekler). */
+    private settlePlugins: () => void = () => {};
+    private pluginsSettled = new Promise<void>((r) => (this.settlePlugins = r));
+    /** `player.use()` ile çalışırken eklenenler. */
+    private readonly runtimePlugins: PluginEntry[] = [];
+    private offGlobalPlugins: (() => void) | null = null;
+    private localeLabels: HopePlayerOptions['labels'];
+    /** Eklenti metinleri yüklenince sözlük tamamlanır (eklentiler ana pakete metin taşımaz). */
+    private offLocaleStrings: (() => void) | null = null;
+    /** Kapsayıcı adı, ekran okuyucu duyuruları ve erişilebilirlik menüsü (bkz. controllers/A11yController). */
+    private readonly a11y: A11yController;
+    private readonly playbackHistory = this.features.slot<PlaybackHistory>();
+    private qoeTracker: QoeTracker | null = null;
+    private analyticsKey = '';
+    private readonly qrResume = this.features.slot<QrResume>();
+    private readonly castController = this.features.slot<CastController>(true);
+    /** İçerik Chromecast'te oynuyor (player kumanda) — yerel reklam / otomatik oynatma devre dışı. */
+    private casting = false;
+    private readonly dubbing = this.features.slot<Dubbing>();
+    /** Kurulu dublaj menüsünün seçenekleri (değişince yeniden kurulur). */
+    private dubbingKey = '';
+    /** Seçili dublaj dili (null = varsayılan); seçenekler yeniden uygulansa da korunur. */
+    private dubbingIndex: number | null = null;
+    /** Son uygulanan seçenekler — dublaj geçişi kaynak listesini buradan kurar. */
+    private playOptions: HopePlayerOptions = {};
+    private readonly liveWallClock = this.features.slot<LiveWallClock>();
+    private readonly instanceKey: string;
+
+    private streamAudio: { tracks: StreamAudioTrack[]; active: number } = { tracks: [], active: -1 };
+    /** Kapı (geri sayım / yaş) açıkken ertelenen init'in en güncel options'ı — ilk tamamlanma tüketir, init bir kez koşar. */
+    private pendingPlaybackOptions: HopePlayerOptions | null = null;
+    /**
+     * countdownScreen gibi alanlar yalnızca .options ile gelir. connectedCallback'teki ilk (options'suz) geçiş chrome'u
+     * bir an açıp player'ı gösteriyordu; 'boot' bloklayıcısı gerçek options gelene kadar bekletir.
+     */
+    private bootResolved = false;
+    private bootGraceTimer: ReturnType<typeof setTimeout> | null = null;
+    /**
+     * Son uygulanan `.options` nesnesi + attribute'lar. `.options` element sayfaya eklenmeden önce verilince
+     * connectedCallback AYNI seçenekleri yeniden uyguluyordu; değişen bir şey yoksa bu ikinci geçiş atlanır.
+     */
+    private lastSynced: { options: HopePlayerOptions; attrs: string } | null = null;
+    /**
+     * applyOptions'ın asenkron kısmı (plugin kurulumu + kaynak yükleme) aynı anda tek kez çalışır. İki geçiş
+     * üst üste binince `!this.ads.ima` gibi kontroller ikisinde de geçiyor, plugin (ör. IMA) iki kez kuruluyordu.
+     * Çalışırken gelen seçenekler bekletilir; bitince yalnızca en sonuncusu uygulanır.
+     */
+    private pluginApplyRun: Promise<void> | null = null;
+    private pendingPluginOptions: HopePlayerOptions | null = null;
+    private _options: HopePlayerOptions = {};
+    /** null = imleç hiç gizlenmez (options.cursorHideDelayMs: false). */
+    private cursorHideDelayMs: number | null = DEFAULT_CURSOR_HIDE_DELAY_MS;
+    /** Kalite menüsünde şu an HLS seviyeleri mi var (kaynak değişince temizlemek için). */
+    /** Son uygulanan options.showRemainingTime — bkz. applyOptions. */
+    private appliedShowRemaining: boolean | undefined;
+    private autoHideDelayMs = DEFAULT_AUTO_HIDE_DELAY_MS;
+    /** Tüm UI'ın paylaştığı tek, mutable sözlük — dil değişince referans değil alanlar güncellenir. */
+    private readonly i18n: HopeLocaleStrings = createLocaleStrings('tr');
+    /** IMA SDK'nın kendi ad-UI dili (skip butonu/sayaç metni) de aynı dili takip etsin diye — bkz. plugins/ads/AdsController. */
+    private localeCode = 'tr';
+
+    constructor() {
+        super();
+        injectIconFont();
+        this.root = this.attachShadow({ mode: 'open' });
+
+        // Tek ayrıştırılan, tüm player'larda paylaşılan stil (bkz. utils/plugin-style).
+        adoptRootStyle(this.root, tailwindCss);
+
+        const wrapper = document.createElement('div');
+        // Tam ekranda yüksekliği zincirlemek için sınıflı (tailwind.css `:host(:fullscreen) .hp-root`).
+        wrapper.className = 'hp-root';
+        wrapper.innerHTML = TEMPLATE;
+        this.root.appendChild(wrapper);
+
+        this.videoArea = this.root.querySelector('.video-area')!;
+        this.videoEl = this.root.querySelector('video')!;
+        this.adLayerEl = this.root.querySelector('[part="ad-layer"]')!;
+        this.instanceKey = `hp-${Math.random().toString(36).slice(2, 10)}`;
+        this.mediaEvents = new MediaEvents(this, this.videoEl, {
+            isAdActive: () => this.isAdPlaying(),
+            segments: () => this._options.segments,
+        });
+        this.state = new PlayerState(this, this.videoEl);
+
+        // Preroll kapısı reklam eklentisinden önce kurulur: videonun ilk play / pause dinleyicisi olmalı
+        // (yuttuğu olayları UI ve hp:play görmesin), autoplay / ilk play araya kaçmasın.
+        const prerollGate = new PrerollGate(this.videoEl);
+        prerollGate.onWaitChange = (waiting) => this.onPrerollWaitChange(waiting);
+        this.videoEl.addEventListener('error', this.onMediaError);
+        this.videoEl.addEventListener('durationchange', this.onDurationForReconnect);
+        this.videoEl.addEventListener('hp-internal:subtitle-error', this.onSubtitleError);
+        for (const ev of ['enterpictureinpicture', 'leavepictureinpicture'] as const) {
+            this.videoEl.addEventListener(ev, () =>
+                this.dispatchEvent(new CustomEvent('hp:pip', { detail: { state: ev === 'enterpictureinpicture' ? 'enter' : 'exit', mode: 'native' } }))
+            );
+        }
+
+        this.loadingSpinner = new LoadingSpinner(this.videoEl);
+        this.root.querySelector('.media-layer')!.appendChild(this.loadingSpinner.el);
+
+        this.errorScreen = new ErrorScreen(this.videoEl, this.i18n);
+        this.errorScreen.setOnRetry(() => void this.source.retry());
+        // hp:error yalnızca kullanıcı hatayı gerçekten görünce — kurtarılan hatalar (yedek kaynak, native → hls.js) sayılmaz.
+        this.errorScreen.setOnShown(({ code, message }) => this.dispatchEvent(new CustomEvent('hp:error', { detail: { message, code } })));
+        // Chrome'un (z-20) üstünde — merkez play butonu ve kontroller hata ekranına binmesin.
+        this.videoArea.appendChild(this.errorScreen.el);
+
+        this.centerPlay = new CenterPlay({
+            videoArea: this.videoArea,
+            label: this.i18n.play,
+            onClick: (e, onChip) => this.tap.centerClick(e, onChip),
+            seekBar: () => this.controlBar.seekBar.el,
+            bottomRow: () => this.controlBar.bottomRow,
+            topBar: () => this.controlBar.topEl,
+        });
+        // Bildirim yalnızca izleyicinin hareketiyle (otomatik oynatmada değil).
+        const markInput = (): void => {
+            this.lastUserInputAt = performance.now();
+        };
+        this.addEventListener('pointerdown', markInput, true);
+        this.addEventListener('keydown', markInput, true);
+
+        this.chromeEl = document.createElement('div');
+        // pointer-events-none: tüm video alanını kaplıyor; açık olsaydı alttaki video/reklam tıklamalarını yutardı.
+        this.chromeEl.className = 'hp-chrome hp:absolute hp:inset-0 hp:z-20 hp:pointer-events-none';
+        this.videoArea.appendChild(this.chromeEl);
+        this.chrome = new ChromeController({
+            host: this,
+            chromeEl: this.chromeEl,
+            videoArea: this.videoArea,
+            video: this.videoEl,
+            setCenterPlay: (shown) => this.centerPlay.setShown(shown),
+            store: this.store,
+            audioMode: () => this.audioMode,
+            settingsOpen: () => this.controlBar.settingsMenu.isOpen,
+            pointerType: () => this.tap.pointerType,
+            autoHideDelayMs: () => this.autoHideDelayMs,
+            cursorHideDelayMs: () => this.cursorHideDelayMs,
+            // captionRenderer / controlBar constructor'da chrome'dan SONRA kuruluyor — o ana kadarki çağrılar için güvenli.
+            onVisibleChange: (visible) => {
+                this.captionRenderer?.setChromeVisible(visible);
+                // Gizli seek bar her karede çizilmez.
+                this.controlBar?.seekBar.setShown(visible);
+            },
+            setMiniProgress: (visible) => this.miniProgress?.setVisible(visible),
+            setAdMode: (reduced) => this.controlBar.setAdMode(reduced),
+            onAdPhase: () => this.onAdPhase(),
+        });
+        this.fullscreen = new FullscreenController({
+            host: this,
+            video: this.videoEl,
+            audioMode: () => this.audioMode,
+            browserFallback: () => this._options.fullscreenMode === 'browser',
+            orientationLock: () => this._options.orientationLock !== false,
+            onState: (active) => this.controlBar.setFullscreenState(active),
+            onIosEnter: () => this.captions.showNatively(),
+            onIosExit: () => this.captions.syncFromNative(),
+        });
+        this.captions = new CaptionsController({
+            host: this,
+            video: this.videoEl,
+            i18n: this.i18n,
+            locale: () => this.localeCode,
+            controlBar: () => this.controlBar,
+            renderer: () => this.captionRenderer,
+            selectStreamTrack: (id) => this.sourceManager.selectTextTrack(id),
+            isDash: () => this.sourceManager.engine.engine === 'dash.js',
+            onTracksChanged: () => this.transcript.instance?.onTracksChanged(),
+        });
+        this.tap = new TapController({
+            video: this.videoEl,
+            chrome: this.chrome,
+            tapGestures: () => this.tapGestures,
+            isHolding: () => !!this.gesture.instance?.isCurrentlyHolding(),
+            compact: () => this.videoArea.hasAttribute('data-compact'),
+            fullscreen: () => this.fullscreen.active,
+        });
+
+        this.sourceManager = new SourceManager(this.videoEl, {
+            onChaptersUrl: (url) => {
+                this.streamChapters = url;
+                void this.syncSegments();
+            },
+            onLevelsChanged: (levels, active) => this.source.onHlsLevels(levels, active),
+            // Çözünürlüğü bildirilmeyen (RESOLUTION'sız) seviyede "0p" gibi anlamsız bir kalite bildirilmez.
+            onRendition: ({ height, bitrate }, auto) => {
+                if (height > 0) this.dispatchEvent(new CustomEvent('hp:qualitychange', { detail: { label: `${height}p`, auto, height, bitrate } }));
+            },
+            onSourceLoad: (src, format) => {
+                this.ads.onSourceLoad();
+                if (this.streamChapters) {
+                    this.streamChapters = null;
+                    void this.syncSegments();
+                }
+                this.dispatchEvent(new CustomEvent('hp:sourcechange', { detail: { src, format } }));
+            },
+            onAudioTracksChanged: this.onStreamAudioTracks,
+            onTextTracksFound: this.captions.onStreamTextTracks,
+            onCues: this.captions.onStreamCues,
+            onFatalError: (kind) => {
+                const code = kind === 'drm' ? 5 : kind === 'unsupported' ? 4 : kind === 'network' ? 2 : 3;
+                this.source.streamErrorCode = code;
+                this.errorScreen.showStreamError(code);
+            },
+            onStreamError: (e) =>
+                this.log.add({
+                    source: 'stream',
+                    message: `${e.type}: ${e.details}`,
+                    fatal: e.fatal,
+                    details: { url: e.url, httpStatus: e.httpStatus, reason: e.reason, engine: e.engine ?? 'hls.js' },
+                }),
+        });
+        this.ads = new AdsCoordinator({
+            host: this,
+            video: this.videoEl,
+            videoArea: this.videoArea,
+            adLayer: this.adLayerEl,
+            gate: prerollGate,
+            i18n: this.i18n,
+            sources: this.sourceManager,
+            fullscreen: this.fullscreen,
+            features: this.features,
+            log: this.log,
+            options: () => this._options,
+            locale: () => this.localeCode,
+            controlBar: () => this.controlBar,
+            chromeBlocked: () => this.chrome.blocked,
+            blockChrome: () => this.blockChrome('ads', 'reduced'),
+            unblockChrome: () => this.unblockChrome('ads'),
+            isAdPlaying: () => this.isAdPlaying(),
+            casting: () => this.casting,
+            contentKey: () => this.source.contentKey(),
+            transformTag: (url, type) => this.adTagTransform(url, type),
+            isAtLiveEdge: () => this.isAtLiveEdge(),
+            seekToLiveEdge: () => this.seekToLiveEdge(),
+            disableSeeking: () => this.disableSeeking(),
+            enableSeeking: () => this.enableSeeking(),
+        });
+        this.a11y = new A11yController({
+            host: this,
+            root: this.root,
+            video: this.videoEl,
+            i18n: this.i18n,
+            mount: this.videoArea,
+            isAdPlaying: () => this.isAdPlaying(),
+            audioMode: () => this.audioMode,
+            slot: this.features.slot(true),
+            menu: () => ({
+                registerSubmenu: (def) => this.controlBar.settingsMenu.registerSubmenu(def),
+                unregisterSubmenu: (key) => this.controlBar.settingsMenu.unregisterSubmenu(key),
+                addQuickButton: (btn, getDef, getParents) => this.controlBar.settingsMenu.addQuickButton(btn, getDef, getParents),
+                seekStep: () => this.keyboard.seekStep,
+                keysFor: (action) => this.keyboard.keysFor(action),
+                extraShortcuts: () => this.pluginHost?.shortcuts() ?? [],
+            }),
+        });
+        this.source = new SourceController({
+            host: this,
+            video: this.videoEl,
+            sources: this.sourceManager,
+            i18n: this.i18n,
+            controlBar: () => this.controlBar,
+            options: () => this._options,
+            gate: () => this.qualityGate,
+            log: (entry) => this.log.add({ source: 'player', ...entry }),
+            dismissError: () => this.errorScreen.dismiss(),
+            onQualitiesChanged: () => this.rewardedUnlock.instance?.onQualitiesChanged(),
+        });
+        // Her ölümcül hata (video.error ve hls.js) buradan geçer: sıradaki biçim grubuna geçilecekse ekran açılmaz.
+        this.errorScreen.setShouldShow(() => !this.sourceManager.isRecovering() && !this.reconnectHandles() && !this.source.tryNext());
+
+        this.controlBar = new ControlBar(
+            this.videoEl,
+            DEFAULT_PLAYBACK_RATES,
+            {
+                onRequestFullscreen: () => this.fullscreen.enter(),
+                liveSyncPosition: () => this.sourceManager.hlsInstance?.liveSyncPosition ?? null,
+                onLiveState: (atLiveEdge, behind) => this.dispatchEvent(new CustomEvent('hp:live', { detail: { atLiveEdge, behind } })),
+                onExitFullscreen: () => this.fullscreen.exit(),
+                isFullscreen: () => this.fullscreen.active,
+                // IMA sonradan kurulur — closure'lar her çağrıda güncel this.ads.ima'yı okur.
+                isAdActive: () => this.isAdPlaying(),
+                interceptTogglePlay: () => this.ads.cancelWait(),
+                onLoadingChange: (loading) => this.chrome.setLoading(loading),
+                onTogglePip: () => this.toggleDocPip(),
+                adTogglePlay: () => this.adPlayback()?.toggleAdPlayPause(),
+                adIsPaused: () => this.adPlayback()?.isAdPaused() ?? true,
+                adVolume: {
+                    isAdActive: () => this.isAdPlaying(),
+                    getVolume: () => this.adPlayback()?.getAdVolume() ?? 1,
+                    setVolume: (v) => this.adPlayback()?.setAdVolume(v),
+                    toggleMute: () => this.adPlayback()?.toggleAdMute(),
+                },
+            },
+            this.i18n
+        );
+        this.chromeEl.appendChild(this.controlBar.el);
+        // İlerleme çubuğu sürüklenirken `data-scrubbing`: eklentiler bu sıradaki duraklatmayı yok sayar.
+        this.controlBar.seekBar.onScrubChange = (on) => {
+            this.toggleAttribute('data-scrubbing', on);
+            // Sürüklerken kontroller açık kalır; bitince (oynuyorsa) normal gizleme sayacı başlar.
+            if (on) this.chrome.cancelAutoHide();
+            else if (!on && !this.videoEl.paused && !this.chrome.blocked) this.chrome.scheduleAutoHide();
+        };
+        // Kompakt (küçük player) düzende sağ grubun taşındığı üst bar — chrome'la birlikte otomatik gizlenir.
+        this.chromeEl.appendChild(this.controlBar.topEl);
+        // "Sesi aç" rozeti chrome'un DIŞINDA: kontroller gizlense de sessiz videoda görünür kalmalı.
+        this.videoArea.appendChild(this.controlBar.volumePanel.unmuteBadge);
+
+        // z-index: video < caption(5) < ad-layer(10) < chrome(20) — reklam altyazıyı kendiliğinden örter.
+        this.captionRenderer = new CaptionRenderer(this.videoEl, this.videoArea, this.controlBar.seekBar.el, this.i18n);
+        this.videoArea.appendChild(this.captionRenderer.layerEl);
+
+        this.keyboard = new KeyboardController(this, this.videoEl, () =>
+            this.fullscreen.toggle()
+        );
+
+        // Tek bir delegasyon dinleyicisi, TÜM butonlar için (bkz. Tooltip.ts'teki
+        // mimari not) — videoArea zaten position:relative (bkz. tailwind.css),
+        // bu yüzden tooltip'in konum hesaplaması bu kapsayıcıya göre doğru çalışır.
+        this.tooltip = new TooltipController(this.videoArea);
+
+        this.contextMenu = new ContextMenu(this.videoArea);
+        this.seekFeedback = new SeekFeedback(this.i18n);
+        this.videoArea.appendChild(this.seekFeedback.el);
+        this.controlBar.onSkip = (delta) => this.seekFeedback.show(delta);
+        this.keyboard.onSeek = (delta) => this.seekFeedback.show(delta);
+        this.keyboard.interceptTogglePlay = () => this.ads.cancelWait();
+        this.keyboard.onToggleCaptions = () => this.captions.toggle();
+        this.keyboard.onTogglePip = () => {
+            if (!document.pictureInPictureEnabled && !this.docPipOptions) return false;
+            this.togglePip();
+            return true;
+        };
+        this.keyboard.onJump = (time) => this.a11y.say(this.i18n.srSeeked(durationText(time, this.i18n.lang)), 200);
+        this.keyboard.onHotkeysChange = () => this.syncShortcuts();
+        this.controlBar.onMobileChange = () => void this.syncTapGestures();
+        this.syncShortcuts();
+        this.controlBar.onCaptionsToggle = () => void this.captions.toggle();
+        // Üst çubuk / buton satırı sonradan dolabiliyor (kompakta geçiş, dil dosyası) — onlar değişince de yeniden ölç.
+        this.centerPlay.observe(this.controlBar.topEl);
+        this.centerPlay.observe(this.controlBar.bottomRow);
+        this.controlBar.seekBar.onKeyboardSeek = (delta) => this.seekFeedback.show(delta);
+
+        // 'boot': gerçek `.options` (ör. countdownScreen) gelene kadar chrome
+        // HİÇ görünmesin diye — bkz. `bootResolved` alanındaki mimari not.
+        this.blockChrome('boot');
+    }
+
+    connectedCallback(): void {
+        this.offGlobalPlugins ??= onGlobalPluginsChange(() => void this.syncPlugins());
+        this.offLocaleStrings ??= onLocaleStrings(() => applyLocale(this.i18n, this.localeCode, this.localeLabels));
+        // tabIndex constructor'da değil burada: tabindex attribute'una yansır ve Custom Elements spec'i
+        // constructor'da attribute eklemeyi yasaklar (createElement "must not have attributes" hatası).
+        // `tabindex` verilmemişse 0 — `this.tabIndex || 0` YAZILMAMALI: attribute'suz öğede tabIndex -1 döner (truthy),
+        // host -1 kalır ve negatif tabindex'li shadow host'un içi Tab sırasından tamamen çıkar (kontrollere klavyeyle
+        // ulaşılamıyordu). Sayfanın kendi verdiği değere (ör. -1) dokunulmaz.
+        if (!this.hasAttribute('tabindex')) this.tabIndex = 0;
+
+        this.controlBar.connect();
+        this.syncFromAttributes();
+        this.a11y.connect();
+
+        // Yalnızca HTML attribute'larıyla kullanım için güvenlik ağı — .options set edilirse bu zamanlayıcı iptal edilir.
+        if (!this.bootResolved) {
+            this.bootGraceTimer = setTimeout(() => {
+                this.bootGraceTimer = null;
+                if (!this.bootResolved) {
+                    this.bootResolved = true;
+                    this.syncFromAttributes();
+                }
+            }, 80);
+        }
+
+        // Bağlıyken dinleyiciler — ayrılınca tek abort() ile kalkar.
+        this.connAbort?.abort();
+        const { signal } = (this.connAbort = new AbortController());
+        this.videoEl.addEventListener('play', this.onPlay, { signal });
+        this.videoEl.addEventListener('pause', this.onPause, { signal });
+        this.videoEl.addEventListener('ended', this.onEnded, { signal });
+        this.videoEl.addEventListener('ratechange', this.onRateChange, { signal });
+        this.mediaEvents.attach();
+        this.addEventListener('pointermove', this.chrome.onPointerMove, { signal });
+        this.addEventListener('pointerleave', this.chrome.onPointerLeave, { signal });
+        this.addEventListener('pointerdown', this.onPointerDownFocus, { signal });
+        this.fullscreen.attach(signal);
+        this.addEventListener('contextmenu', this.onContextMenu, { signal });
+        this.addEventListener('pointerdown', this.tap.onPointerType, { capture: true, signal });
+        // Safari native HLS manifest altyazılarını kendisi textTracks'e ekler — menüye bunları da al.
+        this.videoEl.textTracks.addEventListener('addtrack', this.captions.onNativeTracksChanged, { signal });
+        this.videoEl.textTracks.addEventListener('removetrack', this.captions.onNativeTracksChanged, { signal });
+        // Ayarlar menüsü açıkken kontroller gizlenmesin (mobilde menü de onlarla kayboluyordu).
+        this.controlBar.settingsMenu.onOpenChange = (open) => {
+            if (open) this.chrome.cancelAutoHide();
+            if (!open) this.chrome.scheduleAutoHide();
+            this.tooltip.recheckOcclusion();
+        };
+        // Açık menüyle çakışan tooltip menünün "altında" kalır (gösterilmez).
+        this.tooltip.setOcclusionCheck((r) => {
+            const p = this.controlBar.settingsMenu.panelRect;
+            return !!p && r.left < p.right && r.right > p.left && r.top < p.bottom && r.bottom > p.top;
+        });
+
+        // "Ekrana dokun → oynat/duraklat": doğrudan videoEl'e bağlı, kontrol çubuğu tıklamaları tetiklemez.
+        this.tap.attach(signal);
+        keepScreenAwake(this, this.videoEl, signal, () => this.options.wakeLock !== false);
+        // iOS Safari :active basma geri bildirimini yalnızca touchstart dinleyicisi varsa uygular.
+        this.videoArea.addEventListener('touchstart', noop, { passive: true });
+
+        // Bir mikro görev sonra: `import '@hopeplayer/core'` element'i senkron upgrade ediyor — hemen ardından
+        // `addEventListener('hp:ready', …)` ekleyen sayfa (README örneği) olayı eskiden kaçırıyordu. Önceden bağlanan
+        // dinleyiciler (React / Vue wrapper'ları) olayı yine alır.
+        queueMicrotask(() => {
+            if (this.isConnected) this.dispatchEvent(new CustomEvent('hp:ready'));
+        });
+    }
+
+    /** `moveBefore()` ile taşıma: hiçbir şey yıkılmaz, oynatma sürer. */
+    connectedMoveCallback(): void {
+        /* bilerek boş: tanımlı olması taşımada disconnected / connected çağrılarını önler */
+    }
+
+    disconnectedCallback(): void {
+        // Taşıma (aynı görevde çıkarıp başka yere ekleme) yıkmaz: oynatma ve kurulu eklentiler sürer.
+        queueMicrotask(() => {
+            if (!this.isConnected) this.teardown();
+        });
+    }
+
+    /** Sayfadan gerçekten çıkınca: medya, eklentiler ve sayfa dinleyicileri kalkar; geri eklenince baştan kurulur. */
+    private teardown(): void {
+        this.a11y.disconnect();
+        this.centerPlay.disconnect();
+        this.chrome.showCursor();
+        this.miniProgress?.destroy();
+        this.miniProgress = null;
+        this.connAbort?.abort();
+        this.connAbort = null;
+        this.mediaEvents.detach();
+        this.controlBar.settingsMenu.onOpenChange = null;
+        this.fullscreen.destroy();
+        this.controlBar.disconnect();
+        this.keyboard.disconnect();
+        this.contextMenu.close();
+        this.statsPanel?.destroy();
+        this.statsPanel = null;
+        this.debugPanel?.destroy();
+        this.debugPanel = null;
+        this.videoEl.removeEventListener('error', this.onMediaError);
+        this.videoEl.removeEventListener('durationchange', this.onDurationForReconnect);
+        this.videoEl.removeEventListener('hp-internal:subtitle-error', this.onSubtitleError);
+        this.tapGestures?.destroy();
+        this.sourceManager.destroy();
+        this.ads.teardown();
+        this.audioStage?.destroy();
+        this.audioStage = null;
+        this.features.destroy();
+        this.countdownScreen?.destroy();
+        this.countdownScreen = null;
+        this.ageGate?.destroy();
+        this.ageGate = null;
+        this.geoChecker?.destroy();
+        this.geoChecker = null;
+        this.docPip?.destroy();
+        this.docPip = null;
+        this.reconnect?.destroy();
+        this.reconnect = null;
+        this.engagement?.destroy();
+        this.engagement = null;
+        this.offPrivacy?.();
+        this.offPrivacy = null;
+        this.disconnectCmp?.();
+        this.disconnectCmp = null;
+        this.privacyKey = '';
+        this.pluginHost?.destroy();
+        this.pluginHost = null;
+        this.offGlobalPlugins?.();
+        this.offGlobalPlugins = null;
+        this.offLocaleStrings?.();
+        this.offLocaleStrings = null;
+        this.qoeTracker?.destroy();
+        this.qoeTracker = null;
+        this.analyticsKey = '';
+        this.dubbingKey = '';
+        this.chrome.cancelAutoHide();
+        if (this.bootGraceTimer) clearTimeout(this.bootGraceTimer);
+        this.features.detachBar();
+        // Tekrar sayfaya eklenirse seçenekler baştan uygulansın.
+        this.lastSynced = null;
+    }
+
+    /** Toolbar'ın reklam düğmelerinin hedefi: SSAI, IMA reklamı ya da outstream. */
+    private adPlayback(): Pick<AdsController, 'toggleAdPlayPause' | 'isAdPaused' | 'getAdVolume' | 'setAdVolume' | 'toggleAdMute'> | null {
+        return this.ads.ssaiPlayback() ?? this.ads.ima ?? this.outstream.instance;
+    }
+
+    /** Reklam/consent-farkında plugin'lerin (gesture/sticky/in-view-autoplay) ortak sorgusu. */
+    isAdPlaying(): boolean {
+        return this.chrome.adBlocking;
+    }
+
+    attributeChangedCallback(): void {
+        this.syncFromAttributes();
+    }
+
+    get options(): HopePlayerOptions {
+        return this._options;
+    }
+
+    set options(value: HopePlayerOptions) {
+        this._options = value ?? {};
+        // Attribute'larla birleştir — aksi halde theme alanı olmayan bir .options ataması attribute'tan gelen temayı silerdi.
+        if (this.bootGraceTimer) {
+            clearTimeout(this.bootGraceTimer);
+            this.bootGraceTimer = null;
+        }
+        this.bootResolved = true;
+        // Açık atama her zaman uygulanır (aynı nesne değiştirilip yeniden atanmış olabilir).
+        this.lastSynced = null;
+        this.syncFromAttributes();
+    }
+
+    play(): Promise<void> {
+        // Preroll bekleniyorsa istek kapıda tutulur; reklam (ya da reklamsız içerik) kapı açılınca başlar.
+        if (this.ads.interceptPlay()) return Promise.resolve();
+        return this.videoEl.play();
+    }
+
+    pause(): void {
+        this.videoEl.pause();
+    }
+
+    // ── Okuma / kontrol API'si (içerik videosu) ──
+
+    /** Oynatma konumu (sn); atanırsa o saniyeye sarar. */
+    get currentTime(): number {
+        return this.videoEl.currentTime;
+    }
+    set currentTime(value: number) {
+        if (Number.isFinite(value)) this.videoEl.currentTime = Math.max(0, value);
+    }
+    /** Süre (sn); canlıda Infinity, yüklenmeden NaN. */
+    get duration(): number {
+        return this.videoEl.duration;
+    }
+    get paused(): boolean {
+        return this.videoEl.paused;
+    }
+    get ended(): boolean {
+        return this.videoEl.ended;
+    }
+    get buffered(): TimeRanges {
+        return this.videoEl.buffered;
+    }
+    /** Ses 0–1; kendi ses çubuğu da güncellenir. */
+    get volume(): number {
+        return this.videoEl.volume;
+    }
+    set volume(value: number) {
+        if (Number.isFinite(value)) this.videoEl.volume = Math.min(1, Math.max(0, value));
+    }
+    get muted(): boolean {
+        return this.videoEl.muted;
+    }
+    set muted(value: boolean) {
+        this.videoEl.muted = !!value;
+    }
+    get playbackRate(): number {
+        return this.videoEl.playbackRate;
+    }
+    set playbackRate(value: number) {
+        if (Number.isFinite(value) && value > 0) this.videoEl.playbackRate = value;
+    }
+
+    /** Kalite menüsündeki seçenekler (`auto`: "Otomatik" satırı). */
+    getQualities(): HopeQualityInfo[] {
+        const { options, active } = this.controlBar.settingsMenu.qualityState;
+        return options.map((q) => ({ label: q.label, active: q.label === active, locked: !!q.locked, auto: q.label === this.i18n.autoQuality }));
+    }
+
+    /** Kaliteyi seç: menüdeki etiket ("720p") ya da 'auto'. Bulunamaz ya da kilitliyse false. */
+    setQuality(label: string): boolean {
+        const { options } = this.controlBar.settingsMenu.qualityState;
+        const q = options.find((o) => (label === 'auto' ? o.label === this.i18n.autoQuality : o.label === label));
+        if (!q || q.locked) return false;
+        q.onSelect();
+        return true;
+    }
+
+    /** Altyazı izleri (`options.subtitles` + yayın izleri). */
+    getSubtitles(): HopeSubtitleInfo[] {
+        return this.captions.info();
+    }
+
+    /** Altyazıyı seç: etiket ya da dil kodu; null kapatır. Bulunamazsa false. */
+    setSubtitle(labelOrLang: string | null): boolean {
+        return this.captions.set(labelOrLang);
+    }
+
+    /** Dublaj dilini seç: sıra numarası ya da `srclang`. Bulunamazsa false. */
+    setDubbing(indexOrLang: number | string): boolean {
+        const tracks = this.playOptions.dubbing?.tracks;
+        if (!tracks?.length) return false;
+        const index = typeof indexOrLang === 'number' ? indexOrLang : tracks.findIndex((t) => t.srclang === indexOrLang);
+        if (!tracks[index] || !this.dubbing.instance) return false;
+        this.dubbing.instance.select(index);
+        return true;
+    }
+
+    /** Tam ekran (iPhone'da `fullscreenMode`'a göre). Not: öğenin kendi requestFullscreen()'i değil. */
+    enterFullscreen(): void {
+        if (!this.fullscreen.active) this.fullscreen.enter();
+    }
+    exitFullscreen(): void {
+        if (this.fullscreen.active) this.fullscreen.exit();
+    }
+    toggleFullscreen(): void {
+        this.fullscreen.toggle();
+    }
+    get isFullscreen(): boolean {
+        return this.fullscreen.active;
+    }
+
+    /** Kaynak yüklenmeden önce kurulur — ilk oynatma ölçülsün. */
+    private async applyAnalytics(options: HopePlayerOptions): Promise<void> {
+        const key = options.analytics ? JSON.stringify(options.analytics) : '';
+        if (key === this.analyticsKey) return;
+        this.analyticsKey = key;
+        this.qoeTracker?.destroy();
+        this.qoeTracker = null;
+        if (!options.analytics) return;
+        const { installAnalytics } = await import('./plugins/analytics');
+        if (this.analyticsKey !== key) return;
+        this.qoeTracker = installAnalytics(
+            {
+                hostEl: this,
+                videoEl: this.videoEl,
+                currentSrc: () => this.sourceManager.currentSrc,
+                isAdActive: () => this.isAdPlaying(),
+                currentLevel: () => this.sourceManager.currentLevel(),
+                engine: () => this.sourceManager.engine.engine,
+                isFullscreen: () => this.fullscreen.active,
+                playerId: () => this._options.id,
+                sessionId: () => this.sourceManager.sessionId,
+            },
+            options.analytics === true ? {} : options.analytics
+        );
+    }
+
+    /** Oturumun deneyim (QoE) ölçümleri — `options.analytics` kapalıysa null. */
+    get qoe(): HopeQoeMetrics | null {
+        return this.qoeTracker?.metrics ?? null;
+    }
+
+    /** Şu anki oynatma yolu: `native` (MP4/WebM), `native-hls` (tarayıcının HLS'i), `hls.js` ya da `dash.js` — teşhis için. */
+    get playbackEngine(): PlaybackEngineInfo {
+        return this.sourceManager.engine;
+    }
+
+    /** Paket sürümü (ör. "1.0.4"). */
+    static readonly version = HOPE_PLAYER_VERSION;
+
+    /** Player'ın hata kaydı (medya, yayın, reklam, altyazı) — `options.debug` kapalıyken de tutulur. */
+    get errorLog(): ErrorLog {
+        return this.log;
+    }
+
+    /** Hata ayıklama penceresini aç (sağ tık menüsündeki "Hata ayıklama" ile aynı). */
+    async showDebugLog(): Promise<void> {
+        if (!this.debugPanel) {
+            const { installDebugPanel } = await import('./plugins/debug');
+            this.debugPanel ??= installDebugPanel({ containerEl: this.videoArea, i18n: this.i18n, log: this.log, version: HOPE_PLAYER_VERSION });
+        }
+        this.debugPanel.show();
+    }
+
+    private readonly onMediaError = (): void => {
+        const err = this.videoEl.error;
+        if (!err) return;
+        const names: Record<number, string> = { 1: 'MEDIA_ERR_ABORTED', 2: 'MEDIA_ERR_NETWORK', 3: 'MEDIA_ERR_DECODE', 4: 'MEDIA_ERR_SRC_NOT_SUPPORTED' };
+        const src = this.videoEl.currentSrc;
+        this.log.add({
+            source: 'media',
+            message: err.message || names[err.code] || `MediaError ${err.code}`,
+            // Ses aygıtı yok (Firefox): video sessiz oynamaya devam ediyor — kayda düşer ama ölümcül değil.
+            fatal: !isAudioOutputError(err),
+            details: { code: err.code, name: names[err.code], src: src && !src.startsWith('blob:') ? src : src ? `MediaSource (${this.sourceManager.engine.engine})` : undefined },
+        });
+    };
+
+    private readonly onSubtitleError = (e: Event): void => {
+        const d = (e as CustomEvent<{ src: string; message: string }>).detail;
+        this.log.add({ source: 'subtitles', message: `Subtitle file could not be loaded: ${d.message}`, details: { src: d.src } });
+    };
+
+    /**
+     * Açık reklam tetikleyici reklamını kapat (adTriggers). `layout: 'none'` kreatifleri kendi kodlarından çağırabilir:
+     * `window.top.document.querySelector('hope-player').closeAdTrigger()`.
+     */
+    closeAdTrigger(): void {
+        this.ads.closeTrigger();
+    }
+
+    /** Teknik istatistik panelini aç/kapat (`force`: true = aç, false = kapat). Sağ tık menüsündeki "İstatistikler" ile aynı. */
+    async toggleStats(force?: boolean): Promise<void> {
+        if (!this.statsPanel) {
+            if (force === false) return;
+            const { installStats } = await import('./plugins/stats');
+            this.statsPanel ??= installStats({
+                videoEl: this.videoEl,
+                containerEl: this.videoArea,
+                i18n: this.i18n,
+                version: HOPE_PLAYER_VERSION,
+                getEngine: () => this.sourceManager.engine,
+                getHls: () => this.sourceManager.hlsInstance,
+            });
+        }
+        this.statsPanel.toggle(force);
+    }
+
+    /** Sağ tık: tarayıcı menüsü yerine player adı + sürüm (options.contextMenu). */
+    private readonly onContextMenu = (e: MouseEvent): void => {
+        const config = this.contextMenuConfig;
+        if (!config || this.tap.pointerType !== 'mouse') return;
+        e.preventDefault();
+        this.contextMenu.show(e.clientX, e.clientY, [
+            { label: 'HopeCorePlayer', meta: `v${HOPE_PLAYER_VERSION}` },
+            ...(config.stats ? [{ label: this.i18n.statsTitle, onSelect: () => void this.toggleStats(true) }] : []),
+            // Yalnızca debug açıkken ve kayıtlı bir hata varsa.
+            ...(this.debugEnabled && this.log.entries.length
+                ? [{ label: this.i18n.debugTitle, meta: String(this.log.entries.length), onSelect: () => void this.showDebugLog() }]
+                : []),
+        ]);
+    };
+
+    /** hls.js ile oynatılıyorsa hls.js instance'ı (olaylar, `bandwidthEstimate`, `levels`...); değilse `null`. */
+    get hls(): Hls | null {
+        return this.sourceManager.hlsInstance;
+    }
+
+    /** Eklenti ekler (sayfa yenilenene ya da `remove()` çağrılana kadar). */
+    use<O>(plugin: HopePlugin<O> | PluginLoader, options?: O): PluginInstanceHandle {
+        const entry: PluginEntry = [plugin, options];
+        this.runtimePlugins.push(entry);
+        void this.syncPlugins();
+        return {
+            name: typeof plugin === 'function' ? '' : plugin.name,
+            remove: () => {
+                const i = this.runtimePlugins.indexOf(entry);
+                if (i < 0) return;
+                this.runtimePlugins.splice(i, 1);
+                void this.syncPlugins();
+            },
+        };
+    }
+
+    /** Eklentiyi sayfadaki tüm player'lara ekler. */
+    static use<O>(plugin: HopePlugin<O> | PluginLoader, options?: O): () => void {
+        return registerPlugin(plugin, options);
+    }
+
+    private async syncPlugins(): Promise<void> {
+        try {
+            await this.doSyncPlugins();
+        } finally {
+            this.settlePlugins();
+        }
+    }
+
+    private markPluginsPending(): void {
+        const prev = this.settlePlugins;
+        this.pluginsSettled = new Promise<void>((r) => (this.settlePlugins = r));
+        prev();
+    }
+
+    private async adTagTransform(url: string, type: 'preroll' | 'midroll' | 'postroll'): Promise<string> {
+        const anyPlugins = !!this._options.plugins?.length || this.runtimePlugins.length > 0 || globalPluginEntries().length > 0;
+        if (anyPlugins) await Promise.race([this.pluginsSettled, new Promise((r) => setTimeout(r, 2000))]);
+        return this.pluginHost?.transformAdTag(url, type) ?? url;
+    }
+
+    private async doSyncPlugins(): Promise<void> {
+        const o = this._options;
+        const builtin: PluginEntry[] = o.skipSegments?.length ? [[() => import('./plugins/skip-segments').then((m) => m.skipSegmentsPlugin), o.skipSegments]] : [];
+        const user: PluginEntry[] = [...globalPluginEntries(), ...(o.plugins ?? []), ...this.runtimePlugins];
+        if (!builtin.length && !user.length && !this.pluginHost) return;
+        if (!this.pluginHost) {
+            const { PluginHost } = await import('./plugin-api/PluginHost');
+            this.pluginHost ??= new PluginHost({
+                element: this,
+                state: this.state,
+                video: this.videoEl,
+                videoArea: this.videoArea,
+                chromeEl: this.chromeEl,
+                labels: this.i18n as unknown as Record<string, unknown>,
+                locale: () => this._options.locale ?? 'tr',
+                currentSrc: () => this.sourceManager.currentSrc,
+                isAdPlaying: () => this.isAdPlaying(),
+                blockAds: () => this.blockChrome('ads', 'hidden'),
+                unblockAds: () => this.unblockChrome('ads'),
+                isFullscreen: () => this.fullscreen.active,
+                addControlButton: (btn, position, place) => this.controlBar.addPluginButton(btn, position, place),
+                settings: {
+                    registerToggle: (row) => this.controlBar.settingsMenu.registerToggle(row.key, row),
+                    unregisterToggle: (key) => this.controlBar.settingsMenu.unregisterToggle(key),
+                    registerSubmenu: (def) => this.controlBar.settingsMenu.registerSubmenu(def),
+                    unregisterSubmenu: (key) => this.controlBar.settingsMenu.unregisterSubmenu(key),
+                },
+                log: (message, details) => this.log.add({ source: 'player', message, details }),
+            });
+        }
+        await this.pluginHost.sync(builtin, user);
+    }
+    /** `options.qrResume` kuruluysa "telefonundan devam et" QR ekranını manuel göster (ör. entegratörün kendi "telefona gönder" butonu) — otomatik gösterim kuralları (minElapsed/minRemaining) burada uygulanmaz. */
+    showQrResume(): void {
+        this.qrResume.instance?.show();
+    }
+
+    get showRemainingTime(): boolean {
+        return this.controlBar.getShowRemaining();
+    }
+
+    set showRemainingTime(value: boolean) {
+        this.controlBar.setShowRemaining(value);
+    }
+
+    toggleTimeDisplay(): void {
+        this.controlBar.toggleTimeMode();
+    }
+
+    private syncFromAttributes(): void {
+        const attrOptions: HopePlayerOptions = {
+            src: this.getAttribute('src') ?? undefined,
+            poster: this.getAttribute('poster') ?? undefined,
+            autoplay: this.hasAttribute('autoplay'),
+            muted: this.hasAttribute('muted'),
+            loop: this.hasAttribute('loop'),
+            theme: this.getAttribute('theme') ?? undefined,
+            locale: this.getAttribute('locale') ?? undefined,
+            outstream: this.getAttribute('outstream') ? { adTag: this.getAttribute('outstream')! } : undefined,
+        };
+        const attrs = JSON.stringify(attrOptions);
+        if (this.bootResolved) {
+            if (this.lastSynced?.options === this._options && this.lastSynced.attrs === attrs) return;
+            this.lastSynced = { options: this._options, attrs };
+        }
+        this.setupPrivacy(this._options.privacy);
+        void this.applyOptions({ ...attrOptions, ...this._options });
+    }
+
+    /** `privacy` değişince: başlangıç değerleri, CMP bağlantısı ve ilk yanıt beklemesi (reklam isteği bunu bekler). */
+    private setupPrivacy(o: HopePlayerOptions['privacy']): void {
+        const key = o ? JSON.stringify(o, (_k, v: unknown) => (typeof v === 'function' ? 'fn' : v)) : '';
+        if (key === this.privacyKey) return;
+        this.privacyKey = key;
+        this.disconnectCmp?.();
+        this.disconnectCmp = null;
+        if (!o) return;
+        this.listenPrivacy();
+        setPrivacyPending(
+            import('./plugins/privacy')
+                .then((m) => m.startPrivacy(o, (off) => (this.privacyKey === key ? (this.disconnectCmp = off) : off())))
+                .catch(() => undefined)
+        );
+    }
+
+    private listenPrivacy(): void {
+        this.offPrivacy ??= onPrivacyChange((state, source) => this.onPrivacyChanged(state, source));
+    }
+
+    /** Onay değişti: olay yayılır; reklam onayı geri çekilirse sayfa içi reklamlar kalkar, verilirse kurulur. */
+    private onPrivacyChanged(state: Readonly<PrivacyState>, source: string): void {
+        this.dispatchEvent(new CustomEvent('hp:privacy', { detail: { consent: { ...state }, source } }));
+        this.ads.onPrivacy(state.ads, this.isConnected);
+    }
+
+    /** Gizlilik onayını değiştir (kendi onay sisteminiz) — yalnızca verilen alanlar; sayfadaki tüm player'lar etkilenir. */
+    setPrivacy(consent: PrivacyConsent): void {
+        this.listenPrivacy();
+        updatePrivacy(consent ?? {}, 'api');
+    }
+
+    /** Geçerli gizlilik onayı. */
+    getPrivacy(): PrivacyState {
+        return { ...getPrivacy() };
+    }
+
+    private queuePluginApply(options: HopePlayerOptions): Promise<void> {
+        this.pendingPluginOptions = options;
+        if (!this.pluginApplyRun) {
+            this.pluginApplyRun = (async () => {
+                while (this.pendingPluginOptions) {
+                    const next = this.pendingPluginOptions;
+                    this.pendingPluginOptions = null;
+                    try {
+                        await this.applyPluginsAndPlayback(next);
+                    } catch (err) {
+                        console.error('[hope-player] options could not be applied:', err);
+                    }
+                }
+            })().finally(() => {
+                this.pluginApplyRun = null;
+            });
+        }
+        return this.pluginApplyRun;
+    }
+
+    private async applyOptions(options: HopePlayerOptions): Promise<void> {
+        this.markPluginsPending();
+        if (options.poster) this.videoEl.poster = options.poster;
+        // Cast sırasında yerel video kendiliğinden çalmasın (kaynak değişse bile) — CastController dönüşte geri yükler.
+        if (!this.casting) this.videoEl.autoplay = !!options.autoplay;
+        this.videoEl.muted = !!options.muted;
+        this.videoEl.loop = !!options.loop;
+        this.videoEl.preload = options.preload ?? 'metadata';
+        // iOS: inline oynatma (aksi halde play() videoyu zorla tam ekrana alır). Eski iOS/WebView'lar için webkit- adı.
+        this.videoEl.playsInline = true;
+        this.videoEl.setAttribute('webkit-playsinline', '');
+        this.autoHideDelayMs = options.autoHideDelayMs ?? DEFAULT_AUTO_HIDE_DELAY_MS;
+        this.tap.tapToPlay = options.tapToPlay ?? 'auto';
+        this.cursorHideDelayMs = options.cursorHideDelayMs === false ? null : (options.cursorHideDelayMs ?? DEFAULT_CURSOR_HIDE_DELAY_MS);
+        if (this.cursorHideDelayMs === null) this.chrome.showCursor();
+        this.controlBar.settingsMenu.setQualityBadgeEnabled(options.qualityBadge !== false);
+        // Eskiden okunmuyordu — menü hep varsayılan hızlarla kuruluyordu.
+        this.controlBar.settingsMenu.setPlaybackRates(options.playbackRates ?? DEFAULT_PLAYBACK_RATES);
+        this.controlBar.setLiveSeekBar(options.liveSeekBar !== false);
+        this.controlBar.setOrder(options.controlsOrder ?? null);
+        this.controlBar.setMobileLayout(options.mobileLayout ?? 'always');
+        this.controlBar.setButtonsVisible({ pip: options.pipButton !== false, fullscreen: options.fullscreenButton !== false });
+        this.controlBar.volumePanel.setOrientation(options.volumeSlider === 'vertical' ? 'vertical' : 'horizontal');
+        this.controlBar.volumePanel.setPercentVisible(options.volumePercent !== false);
+        this.controlBar.setCaptionsButtonEnabled(options.captionsButton !== false);
+        this.docPipOptions = options.documentPip && 'documentPictureInPicture' in window ? (options.documentPip === true ? {} : options.documentPip) : null;
+        this.controlBar.setDocPip(this.docPipOptions !== null, this.docPip?.active ?? false);
+        if (options.miniProgress && !this.miniProgress) {
+            this.miniProgress = new MiniProgress(this.videoEl);
+            this.videoArea.appendChild(this.miniProgress.el);
+            this.chrome.updateMiniProgress();
+        } else if (!options.miniProgress && this.miniProgress) {
+            this.miniProgress.destroy();
+            this.miniProgress = null;
+        }
+        // Yalnızca DEĞER değişince uygula — başka bir option güncellemesi kullanıcının tıklayarak seçtiği modu sıfırlamasın.
+        this.debugEnabled = !!options.debug;
+        if (!this.debugEnabled) this.debugPanel?.hide();
+        this.contextMenuConfig =
+            options.contextMenu === false ? null : { stats: typeof options.contextMenu === 'object' && options.contextMenu.stats === true };
+        if (!this.contextMenuConfig) this.contextMenu.close();
+        const seekStep = options.keyboardSeekStep && options.keyboardSeekStep > 0 ? options.keyboardSeekStep : DEFAULT_KEYBOARD_SEEK_STEP;
+        this.keyboard.seekStep = seekStep;
+        this.keyboard.setGlobal(options.globalShortcuts === true);
+        this.keyboard.frameRate = options.frameRate && options.frameRate > 0 ? options.frameRate : null;
+        this.keyboard.rates = options.playbackRates ?? DEFAULT_PLAYBACK_RATES;
+        this.keyboard.setHotkeys(options.hotkeys);
+        this.controlBar.seekBar.keyboardStep = seekStep;
+        const skip = options.skipButtons === true ? {} : options.skipButtons || null;
+        this.controlBar.setSkipButtons(
+            skip && skip.back !== false ? (skip.back ?? DEFAULT_SKIP_SECONDS) : null,
+            skip && skip.forward !== false ? (skip.forward ?? DEFAULT_SKIP_SECONDS) : null
+        );
+        if (options.showRemainingTime !== undefined && options.showRemainingTime !== this.appliedShowRemaining) {
+            this.appliedShowRemaining = options.showRemainingTime;
+            this.controlBar.setShowRemaining(options.showRemainingTime);
+        }
+        const ratio = normalizeAspectRatio(options.aspectRatio);
+        if (ratio) this.style.setProperty('--hp-aspect-ratio', ratio);
+        else this.style.removeProperty('--hp-aspect-ratio');
+        if (options.theme) this.setAttribute('data-theme', options.theme);
+        else this.removeAttribute('data-theme');
+
+        this.localeCode = options.locale ?? 'tr';
+        this.localeLabels = options.labels;
+        applyLocale(this.i18n, options.locale, options.labels);
+        this.refreshAllLabels();
+        const wanted = this.localeCode;
+        void ensureLocale(wanted).then((fresh) => {
+            if (!fresh || this.localeCode !== wanted) return;
+            applyLocale(this.i18n, wanted, this.localeLabels);
+            this.refreshAllLabels();
+        });
+
+        if (!this.bootResolved) {
+            return;
+        }
+        await this.queuePluginApply(options);
+    }
+
+    /** applyOptions'ın asenkron kısmı — yalnızca queuePluginApply üzerinden, sırayla çalışır. */
+    private async applyPluginsAndPlayback(options: HopePlayerOptions): Promise<void> {
+        // Outstream: içerik yok, yalnızca reklam — oynatma akışının geri kalanı atlanır.
+        await this.outstream.keyed(
+            featureKey(options.outstream),
+            () => import('./plugins/outstream'),
+            (m) =>
+                m.installOutstream(
+                    {
+                        hostEl: this,
+                        videoArea: this.videoArea,
+                        videoEl: this.videoEl,
+                        adLayerEl: this.adLayerEl,
+                        locale: this.localeCode,
+                        labels: () => this.i18n,
+                        setAdMode: (on) => {
+                            // Önce yeni engelleyici, sonra eskisi: arada kontroller bir an açılmasın.
+                            if (on) {
+                                this.blockChrome('ads', 'reduced');
+                                this.unblockChrome('outstream');
+                            } else {
+                                this.blockChrome('outstream');
+                                this.unblockChrome('ads');
+                            }
+                        },
+                        onAdProgress: (info) => this.controlBar.setAdInfo(info),
+                        onAdPlayStateChange: () => this.controlBar.refreshAdPlayState(),
+                        log: (entry) => this.log.add({ source: 'ads', ...entry }),
+                    },
+                    options.outstream!
+                )
+        );
+        if (options.outstream) {
+            this.blockChrome('outstream');
+            this.unblockChrome('boot');
+            return;
+        }
+        this.unblockChrome('outstream');
+        this.ads.prepare(options);
+
+        await this.applyAudioMode(options);
+
+        // Gate plugin'leri (countdown/geo) KAYNAK YÜKLENMEDEN/autoplay denenmeden
+        // ÖNCE kuruluyor ki blockChrome() + 'play' dinleyicisi zaten takılı olsun
+        // — aksi halde autoplay bir an için gerçekten oynamaya başlayabilirdi.
+        const gateCtx = (key = 'countdown-geo') => ({
+            videoEl: this.videoEl,
+            overlayContainerEl: this.videoArea,
+            blockChrome: () => this.blockChrome(key),
+            unblockChrome: () => this.unblockChrome(key),
+            i18n: this.i18n,
+        });
+
+        if (options.countdownScreen && !this.countdownScreen) {
+            const { installCountdownScreen } = await import('./plugins/countdown-screen');
+            this.countdownScreen = installCountdownScreen(gateCtx(), options.countdownScreen);
+        }
+
+        if (options.geoChecker && !this.geoChecker) {
+            const { installGeoChecker } = await import('./plugins/geo-checker');
+            this.geoChecker = installGeoChecker(gateCtx(), options.geoChecker);
+        }
+
+        if (options.ageGate && !this.ageGate) {
+            const { installAgeGate } = await import('./plugins/age-gate');
+            this.ageGate = installAgeGate({ ...gateCtx('age'), hostEl: this }, options.ageGate);
+        } else this.ageGate?.setOptions(options.ageGate);
+
+        this.unblockChrome('boot');
+
+        await this.playAfterGates(options);
+    }
+
+    /** Eklentinin yüklediği yeni öğe (story, playlist, kamera): önceki öğenin hata ekranı kalmasın. */
+    private loadItem(src: string, type?: string): Promise<void> {
+        this.errorScreen.dismiss();
+        this.source.streamErrorCode = undefined;
+        this.reconnect?.reset();
+        return this.sourceManager.load(src, type);
+    }
+
+    /** Kapılar (geri sayım, yaş) geçilene kadar kaynak / reklam / autoplay ertelenir. */
+    private async playAfterGates(options: HopePlayerOptions): Promise<void> {
+        const gate = [this.countdownScreen, this.ageGate].find((g) => g && !g.isComplete());
+        if (!gate) return this.initPlayback(options);
+        this.pendingPlaybackOptions = options;
+        gate.onComplete(() => {
+            const pending = this.pendingPlaybackOptions;
+            this.pendingPlaybackOptions = null;
+            if (pending) void this.playAfterGates(pending);
+        });
+    }
+
+    private async initPlayback(options: HopePlayerOptions): Promise<void> {
+        const cmcd = options.cmcd ? { ...(options.cmcd === true ? {} : options.cmcd) } : null;
+        if (cmcd && !cmcd.contentId && options.id) cmcd.contentId = options.id;
+        this.sourceManager.configure(options.hls, { dash: options.dash, drm: options.drm, qualityLimit: options.qualityLimit, cmcd });
+        const ssai = options.ssai;
+        this.ads.applyScte35(!!(options.scte35 || (typeof options.ads === 'object' && options.ads.live?.scte35) || (typeof ssai === 'object' && ssai.scte35Breaks)));
+        this.ads.applySsai(ssai);
+        await this.applyAnalytics(options);
+        this.errorScreen.dismiss();
+        this.reconnect?.reset();
+        await this.applyRewardedUnlock(options);
+
+        // Dublaj seçenekleri değişti (başka film): varsayılan dile dön.
+        const dubKey = options.dubbing ? JSON.stringify(options.dubbing) : '';
+        if (dubKey !== this.dubbingKey) this.dubbingIndex = null;
+        this.playOptions = options;
+        await this.source.start(this.playbackSources(options), options);
+
+        await this.ads.apply(options);
+        await this.applyCast(options);
+
+        // Seçenek değişince yeniden kurulur, kaldırılınca kalkar (bkz. controllers/FeatureSlot).
+        await this.gesture.keyed(
+            featureKey(options.gesture),
+            () => import('./plugins/gesture'),
+            (m) => m.installGesture({ videoEl: this.videoEl, overlayContainerEl: this.videoArea, isAdActive: () => this.isAdPlaying() }, featureOptions(options.gesture))
+        );
+
+        await this.loopSection.keyed(
+            featureKey(options.loopSection),
+            () => import('./plugins/loop-section'),
+            (m) =>
+                m.installLoopSection(
+                    {
+                        videoEl: this.videoEl,
+                        seekBarEl: this.controlBar.seekBar.el,
+                        markers: this.controlBar.seekBar,
+                        addControlButton: (label, icon, onClick) => this.controlBar.addButton(label, icon, onClick, 'loop'),
+                        i18n: this.i18n,
+                    },
+                    featureOptions(options.loopSection)
+                )
+        );
+
+        await this.inViewAutoplay.keyed(
+            featureKey(options.inViewAutoplay),
+            () => import('./plugins/in-view-autoplay'),
+            (m) =>
+                m.installInViewAutoplay(
+                    // Video TV'deyken ya da Document PiP penceresindeyken sayfa kaydırılınca duraklatma.
+                    { videoEl: this.videoEl, observeEl: this, isAdActive: () => this.isAdPlaying() || this.casting || !!this.docPip?.active },
+                    featureOptions(options.inViewAutoplay)
+                )
+        );
+
+        await this.sticky.keyed(
+            featureKey(options.sticky),
+            () => import('./plugins/sticky'),
+            (m) => {
+                const off = m.installSticky(
+                    {
+                        key: this.instanceKey,
+                        videoEl: this.videoEl,
+                        hostEl: this,
+                        wrapperEl: this,
+                        closeButtonMountEl: this.videoArea,
+                        isAdActive: () => this.isAdPlaying(),
+                        isSuspended: () => !!this.docPip?.active,
+                        i18n: this.i18n,
+                    },
+                    featureOptions(options.sticky)
+                );
+                return { destroy: off, refreshLabels: () => off.refreshLabels?.() };
+            }
+        );
+
+        await this.playlistRunner.keyed(
+            featureKey(options.playlist),
+            () => import('./plugins/playlist'),
+            (m) =>
+                m.installPlaylist(
+                    {
+                        videoEl: this.videoEl,
+                        hostEl: this,
+                        panelEl: this.getOrCreatePanelContainer(),
+                        loadSource: (src, type) => this.loadItem(src, type),
+                        setPoster: (url) => {
+                            this.videoEl.poster = url;
+                        },
+                        requestFreshAd: (tag) => this.ads.ima?.resetForNewItem(tag),
+                        isAdActive: () => this.isAdPlaying(),
+                        i18n: this.i18n,
+                    },
+                    options.playlist!
+                )
+        );
+
+        await this.hopeStory.keyed(
+            featureKey(options.story),
+            () => import('./plugins/story'),
+            (m) =>
+                m.installStory(
+                    {
+                        videoEl: this.videoEl,
+                        hostEl: this,
+                        videoAreaEl: this.videoArea,
+                        playerBodyEls: [this.root.querySelector<HTMLDivElement>('.media-layer')!, this.chromeEl, this.centerPlay.el],
+                        loadSource: (src, type) => this.loadItem(src, type),
+                        setPoster: (url) => {
+                            this.videoEl.poster = url;
+                        },
+                        requestFreshAd: (tag) => this.ads.ima?.resetForNewItem(tag),
+                        i18n: this.i18n,
+                    },
+                    options.story!
+                )
+        );
+
+        await this.markProgress.keyed(
+            featureKey(options.markers),
+            () => import('./plugins/markers'),
+            (m) =>
+                m.installMarkers(
+                    {
+                        videoEl: this.videoEl,
+                        overlayContainerEl: this.videoArea,
+                        addSeekBarMarker: (ratio, extraClass, label) => this.controlBar.seekBar.addMarker(ratio, extraClass, label),
+                        i18n: this.i18n,
+                    },
+                    options.markers!
+                )
+        );
+
+        await this.syncSegments();
+
+        await this.spriteThumbnails.keyed(
+            featureKey(options.spriteThumbnails),
+            () => import('./plugins/sprite-thumbnails'),
+            (m) => m.installSpriteThumbnails({ videoEl: this.videoEl, seekBar: this.controlBar.seekBar, playerWidth: () => this.videoArea.clientWidth }, options.spriteThumbnails!)
+        );
+
+        await this.applyTranscript(options);
+        await this.applyHeatmap(options);
+        await this.applyInteractive(options);
+        await this.applyMultiview(options);
+        await this.applyShare(options);
+        await this.applyReview(options);
+        this.applyReconnect(options);
+        await this.applyAudioDescription(options);
+        await this.applyEngagementPlugins(options);
+        // Document PiP parçası önceden yüklenir — tıklamada (kullanıcı hareketi süresi içinde) pencere hemen açılsın.
+        if (this.docPipOptions && !this.docPip) {
+            const { installDocumentPip } = await import('./plugins/doc-pip');
+            this.docPip ??= installDocumentPip({
+                hostEl: this,
+                videoArea: this.videoArea,
+                rootEl: this.root.querySelector('.hp-root')!,
+                css: tailwindCss,
+                i18n: this.i18n,
+                onChange: (active, win) => this.onDocPipChange(active, win),
+                forwardKey: (e) => this.forwardPipKey(e),
+            });
+        }
+
+        // Ayar değişince (ör. playlist'te sıradaki video, mode) yeniden kurulur — eski kart / ekran kalmasın.
+        await this.redirectScreen.keyed(
+            featureKey(options.redirectScreen),
+            () => import('./plugins/redirect-screen'),
+            (m) =>
+                m.installRedirectScreen(
+                    { hostEl: this, videoEl: this.videoEl, overlayContainerEl: this.videoArea, isAdActive: () => this.isAdPlaying(), i18n: this.i18n },
+                    options.redirectScreen!
+                )
+        );
+
+        await this.a11y.apply(options);
+        // Eklentiler: yerleşik olanlar (API üstüne kurulu) + sayfa geneli (registerPlugin) + options.plugins + player.use().
+        await this.syncPlugins();
+        // Zaman ve ses geçmişi — QR ile devamdan (?vtime=) ÖNCE kurulur: o parametreyi uygulayıp adresten siliyor; link
+        // ile gelen konum bu açılışta kayıtlı konumu ezer.
+        await this.playbackHistory.keyed(
+            featureKey(options.history),
+            async () => {
+                const qrParam = options.qrResume ? (options.qrResume.paramName ?? 'vtime') : null;
+                const linkTimePresent = !!qrParam && new URL(location.href).searchParams.has(qrParam);
+                return { m: await import('./plugins/history'), linkTimePresent };
+            },
+            ({ m, linkTimePresent }) =>
+                m.installHistory(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        overlayContainerEl: this.videoArea,
+                        i18n: this.i18n,
+                        currentSrc: () => this.sourceManager.currentSrc,
+                        isAdActive: () => this.isAdPlaying(),
+                        mutedRequested: () => !!this._options.muted,
+                        linkTimePresent,
+                    },
+                    featureOptions(options.history)
+                )
+        );
+        await this.qrResume.keyed(
+            featureKey(options.qrResume),
+            () => import('./plugins/qr-resume'),
+            (m) => m.installQrResume({ videoEl: this.videoEl, overlayContainerEl: this.videoArea, i18n: this.i18n }, options.qrResume!)
+        );
+        // QrResume aç/kapa satırı her initPlayback'te yeniden eklenir (dil değişimi vb.); kapalıysa kalkar.
+        const qr = this.qrResume.instance;
+        this.controlBar.settingsMenu.setQrResumeToggle(
+            qr && {
+                label: this.i18n.qrResumeMenuLabel,
+                getValueLabel: () => (qr.isEnabled() ? this.i18n.qrResumeOn : this.i18n.qrResumeOff),
+                onToggle: () => qr.setEnabled(!qr.isEnabled()),
+            }
+        );
+
+        await this.syncTapGestures();
+
+        await this.ads.applyLate(options);
+
+        this.dubbingKey = dubKey;
+        await this.dubbing.keyed(
+            options.dubbing?.tracks?.length ? dubKey : '',
+            () => import('./plugins/dubbing'),
+            (m) =>
+                m.installDubbing(
+                    {
+                        selectTrack: (index) => this.selectDubbing(index),
+                        registerSubmenu: (def) => this.controlBar.settingsMenu.registerSubmenu(def),
+                        unregisterSubmenu: (key) => this.controlBar.settingsMenu.unregisterSubmenu(key),
+                        i18n: this.i18n,
+                    },
+                    options.dubbing!
+                )
+        );
+
+        await this.liveWallClock.keyed(
+            featureKey(options.liveWallClock),
+            () => import('./plugins/live'),
+            (m) =>
+                m.installLiveWallClock(
+                    {
+                        videoEl: this.videoEl,
+                        seekBarEl: this.controlBar.seekBar.el,
+                        addControlElement: (el) => this.controlBar.addElement(el, 'liveClock'),
+                        i18n: this.i18n,
+                        getPlayingDate: () => {
+                            const playing = this.sourceManager.hlsInstance?.playingDate;
+                            if (playing) return playing;
+                            // Safari native HLS: yayının başlangıç tarihi + konum.
+                            const start = (this.videoEl as HTMLVideoElement & { getStartDate?: () => Date }).getStartDate?.();
+                            const ms = start?.getTime() ?? NaN;
+                            return Number.isFinite(ms) && ms > 0 ? new Date(ms + this.videoEl.currentTime * 1000) : null;
+                        },
+                    },
+                    featureOptions(options.liveWallClock)
+                )
+        );
+        // Canlıda seek bar hover'ında duvar saati tooltip'i gösterilir, varsayılan "-1:24" değil.
+        this.controlBar.seekBar.liveHoverHandled = !!this.liveWallClock.instance;
+
+        this.captions.setOptionTracks(options.subtitles);
+    }
+
+    /** Transkript paneli — ayar değişince yeniden kurulur. */
+    private async applyTranscript(options: HopePlayerOptions): Promise<void> {
+        const o = options.transcript;
+        await this.transcript.keyed(
+            o ? JSON.stringify(o) : '',
+            () => import('./plugins/transcript'),
+            ({ installTranscript }) =>
+                installTranscript(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        overlayEl: this.videoArea,
+                        i18n: this.i18n,
+                        getTracks: () => this.captions.list(),
+                        activeLabel: () => this.captions.activeLabel,
+                        addButton: (label, icon, onClick) => this.controlBar.addButton(label, icon, onClick, 'transcript'),
+                    },
+                    typeof o === 'object' ? o : {}
+                )
+        );
+    }
+
+    /** Paylaşım — ayar değişince yeniden kurulur. */
+    private async applyShare(options: HopePlayerOptions): Promise<void> {
+        const o = options.share;
+        await this.share.keyed(
+            o ? JSON.stringify(o) : '',
+            () => import('./plugins/share'),
+            ({ installShare }) =>
+                installShare(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        overlayEl: this.videoArea,
+                        i18n: this.i18n,
+                        addButton: (label, icon, onClick) => this.controlBar.addButton(label, icon, onClick, 'share'),
+                        isLive: () => this.videoEl.duration === Infinity,
+                    },
+                    typeof o === 'object' ? o : {}
+                )
+        );
+    }
+
+    /** Reklam başladı / bitti — 1.8 eklentilerine haber ver. */
+    private onAdPhase(): void {
+        this.engagement?.onAdPhase();
+    }
+
+    /** 1.8 eklentileri: ödeme duvarı, filigran, klip, birlikte izle, tepkiler, eğitim modu, podcast, işaret dili. */
+    private async applyEngagementPlugins(options: HopePlayerOptions): Promise<void> {
+        const o = options;
+        if (!(o.paywall || o.watermark || o.clips || o.watchParty || o.reactions || o.course || o.podcast || o.signLanguage || o.ambient || o.stableVolume || o.snapshot || o.touchLock) && !this.engagement) return;
+        if (!this.engagement) {
+            const { EngagementController } = await import('./plugins/engagement');
+            this.engagement ??= new EngagementController({
+                hostEl: this,
+                videoEl: this.videoEl,
+                videoArea: this.videoArea,
+                i18n: this.i18n,
+                controlBar: this.controlBar,
+                isAdPlaying: () => this.isAdPlaying(),
+                blockChrome: (key) => this.blockChrome(key),
+                unblockChrome: (key) => this.unblockChrome(key),
+                holdChrome: (key, hold) => this.chrome.hold(key, hold),
+                log: (message) => this.log.add({ source: 'player', message }),
+            });
+        }
+        await this.engagement.apply(options);
+    }
+
+    /** Ödeme duvarının kilidini aç (abone oldu / giriş yaptı) — video kaldığı yerden sürer. */
+    declare unlockPaywall: () => void;
+    /** Klip seçiciyi aç (`options.clips` gerekir). */
+    declare openClip: () => void;
+    /** Birlikte izle: kanalınızdan gelen mesajı uygula. */
+    declare receiveWatchParty: (message: WatchPartyMessage) => void;
+    /** Birlikte izle: o anki durumu `sync` olarak gönder (ör. odaya yeni biri katılınca). */
+    declare sendWatchPartySync: () => void;
+    /** Uzaktan gelen emoji tepkisini göster (`options.reactions`). */
+    declare addReaction: (emoji: string) => void;
+    /** Uzaktan gelen yorumu hemen akıt (`options.reactions`). */
+    declare addComment: (comment: { text: string; author?: string }) => void;
+    /** Eğitim modu ilerlemesi (izlenen süre, yüzde, aralıklar, notlar); `course` yoksa null. */
+    declare getCourseProgress: () => CourseProgress | null;
+    /** Eğitim modu not panelini aç / kapat. */
+    declare toggleCourseNotes: (force?: boolean) => void;
+    /** Uyku zamanlayıcısı: dakika, 'end' (bölüm sonunda) ya da null (kapat). */
+    declare setSleepTimer: (value: number | 'end' | null) => void;
+    /** İşaret dili videosunu aç / kapat. */
+    declare toggleSignLanguage: (force?: boolean) => void;
+
+    // 1.8 yöntemleri tek tablodan: "yöntem eklenti işlev" — eklenti kurulu değilse null döner.
+    static {
+        for (const row of 'unlockPaywall paywall unlock,openClip clips open,receiveWatchParty watchParty receive,sendWatchPartySync watchParty sendSync,addReaction reactions addReaction,addComment reactions addComment,getCourseProgress course getProgress,toggleCourseNotes course toggleNotes,setSleepTimer podcast setSleep,toggleSignLanguage signLanguage toggle'.split(',')) {
+            const [m, plugin, fn] = row.split(' ') as [string, string, string];
+            Object.defineProperty(HopePlayerElement.prototype, m, {
+                value(this: HopePlayerElement, ...args: unknown[]) {
+                    const target = (this.engagement as unknown as Record<string, Record<string, (...a: unknown[]) => unknown> | null> | null)?.[plugin];
+                    return target ? target[fn]!(...args) : null;
+                },
+                writable: true,
+                configurable: true,
+            });
+        }
+    }
+
+    /** İnceleme modu — yalnızca şekil değişince yeniden kurulur, fonksiyonlar yerinde güncellenir. */
+    private async applyReview(options: HopePlayerOptions): Promise<void> {
+        const o = options.review;
+        await this.review.keyed(
+            o ? JSON.stringify({ ...o, submit: !!o.submit }) : '',
+            () => import('./plugins/review'),
+            ({ installReview }) =>
+                installReview(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        overlayEl: this.videoArea,
+                        i18n: this.i18n,
+                        addButton: (label, icon, onClick) => this.controlBar.addButton(label, icon, onClick, 'review'),
+                        isLive: () => this.videoEl.duration === Infinity,
+                        playerId: () => this._options.id,
+                        locale: () => this.localeCode,
+                        quality: () => {
+                            const q = this.getQualities().find((x) => x.active);
+                            const label = q?.label ?? (this.videoEl.videoHeight ? `${this.videoEl.videoHeight}p` : null);
+                            return { label, height: this.videoEl.videoHeight || null };
+                        },
+                        captions: () => this.captions.activeLabel,
+                        isFullscreen: () => this.isFullscreen,
+                        frameDuration: () => this.keyboard.frameDuration,
+                        version: HOPE_PLAYER_VERSION,
+                    },
+                    o!
+                ),
+            (r) => r.setOptions(o!)
+        );
+    }
+
+    /** Bağlantı koptu ekranı: canlıda varsayılan açık, parça yayın canlı anlaşılınca (çevrimiçiyken) yüklenir. */
+    private applyReconnect(options: HopePlayerOptions): void {
+        const r = options.reconnect;
+        this.reconnectOpts = r === false ? null : r === true || r === undefined ? {} : r;
+        if (!this.reconnectOpts) {
+            this.reconnect?.destroy();
+            this.reconnect = null;
+            return;
+        }
+        this.reconnect?.setOptions(this.reconnectOpts);
+        if (this.reconnectOpts.vod || this.videoEl.duration === Infinity) void this.ensureReconnect();
+    }
+
+    private readonly onDurationForReconnect = (): void => {
+        if (this.videoEl.duration === Infinity && this.reconnectOpts) void this.ensureReconnect();
+    };
+
+    private async ensureReconnect(): Promise<void> {
+        if (this.reconnect || this.reconnectLoading || !this.reconnectOpts) return;
+        this.reconnectLoading = true;
+        try {
+            const { installReconnect } = await import('./plugins/reconnect');
+            if (this.reconnect || !this.reconnectOpts || !this.isConnected) return;
+            this.reconnect = installReconnect(
+                {
+                    hostEl: this,
+                    videoEl: this.videoEl,
+                    overlayEl: this.videoArea,
+                    i18n: this.i18n,
+                    isLive: () => this.videoEl.duration === Infinity,
+                    adActive: () => this.isAdPlaying(),
+                    reload: (resumeAt) => {
+                        this.errorScreen.dismiss();
+                        const v = this.videoEl;
+                        if (resumeAt > 0) v.addEventListener('loadedmetadata', () => (v.currentTime = resumeAt), { once: true });
+                        return this.sourceManager.reload();
+                    },
+                    showError: () => this.errorScreen.showStreamError(2),
+                },
+                this.reconnectOpts
+            );
+        } catch {
+            /* parça yüklenemedi — normal hata ekranı kalır */
+        } finally {
+            this.reconnectLoading = false;
+        }
+    }
+
+    /** Ağ hatasını bağlantı koptu ekranı üstlenirse true. */
+    private reconnectHandles(): boolean {
+        if (!this.reconnect) return false;
+        return this.reconnect.handle(this.videoEl.error?.code ?? this.source.streamErrorCode ?? 0);
+    }
+
+    /** İnceleme panelini aç / kapat (`options.review` gerekir). */
+    openReview(): void {
+        this.review.instance?.open();
+    }
+
+    closeReview(): void {
+        this.review.instance?.close();
+    }
+
+    /** İzleyicinin bu videoda gönderdiği inceleme sayısı. */
+    get reviewCount(): number {
+        return this.review.instance?.getCount() ?? 0;
+    }
+
+    /** Paylaşım panelini aç (`options.share` gerekir). */
+    openShare(): void {
+        this.share.instance?.open();
+    }
+
+    /** Sesli betimleme — ayar değişince yeniden kurulur. */
+    private async applyAudioDescription(options: HopePlayerOptions): Promise<void> {
+        const o = options.audioDescription;
+        await this.audioDescription.keyed(
+            o ? JSON.stringify(o) : '',
+            () => import('./plugins/audio-description'),
+            ({ installAudioDescription }) =>
+                installAudioDescription(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        i18n: this.i18n,
+                        registerSubmenu: (def) => this.controlBar.settingsMenu.registerSubmenu(def),
+                        unregisterSubmenu: (k) => this.controlBar.settingsMenu.unregisterSubmenu(k),
+                        streamAudio: () => this.streamAudio,
+                        setAudioTrack: (i) => this.sourceManager.setAudioTrack(i),
+                    },
+                    typeof o === 'object' ? o : {}
+                )
+        );
+    }
+
+    /** Sesli betimlemeyi aç / kapat (`options.audioDescription` gerekir). */
+    setAudioDescription(enabled: boolean): void {
+        this.audioDescription.instance?.setEnabled(enabled);
+    }
+
+    /** Çoklu kamera — kamera listesi / ayar değişince yeniden kurulur. */
+    private async applyMultiview(options: HopePlayerOptions): Promise<void> {
+        const o = options.multiview;
+        await this.multiview.keyed(
+            o?.sources?.length ? JSON.stringify(o) : '',
+            () => import('./plugins/multiview'),
+            ({ installMultiview }) =>
+                installMultiview(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        videoAreaEl: this.videoArea,
+                        i18n: this.i18n,
+                        isAdActive: () => this.isAdPlaying(),
+                        loadSource: (src, type) => this.loadItem(src, type),
+                        mainHls: () => this.sourceManager.hlsInstance as unknown as import('./plugins/multiview').HlsLike | null,
+                        addButton: (label, icon, onClick) => this.controlBar.addButton(label, icon, onClick, 'multiview'),
+                    },
+                    o!
+                )
+        );
+    }
+
+    /** Çoklu kamerada kamerayı değiştir (`options.multiview` gerekir). */
+    switchCamera(id: string): void {
+        void this.multiview.instance?.switchTo(id);
+    }
+
+    /** Çoklu kamera görünümü: 'focus' (tek + küçükler) ya da 'grid' (bölünmüş). */
+    setMultiviewLayout(layout: 'focus' | 'grid'): void {
+        this.multiview.instance?.setLayout(layout);
+    }
+
+    /** Etkileşimli içerik — öğeler değişince yeniden kurulur (`onAnswer` fonksiyonu anahtara girmez). */
+    private async applyInteractive(options: HopePlayerOptions): Promise<void> {
+        const o = options.interactive;
+        await this.interactive.keyed(
+            o?.items?.length ? JSON.stringify({ ...o, onAnswer: undefined }) : '',
+            () => import('./plugins/interactive'),
+            ({ installInteractive }) =>
+                installInteractive(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        overlayEl: this.videoArea,
+                        i18n: this.i18n,
+                        isAdActive: () => this.isAdPlaying(),
+                        addSeekBarMarker: (ratio, extraClass, label) => this.controlBar.seekBar.addMarker(ratio, extraClass, label),
+                    },
+                    o!
+                ),
+            (i) => i.setOptions(o!)
+        );
+    }
+
+    /** Isı haritası — veri değişince yeniden çizilir. */
+    private async applyHeatmap(options: HopePlayerOptions): Promise<void> {
+        const h = options.heatmap;
+        const o = Array.isArray(h) ? { data: h } : h;
+        await this.heatmap.keyed(
+            o && (o.data?.length || o.src) ? JSON.stringify(o) : '',
+            () => import('./plugins/heatmap'),
+            ({ installHeatmap }) =>
+                installHeatmap(
+                    {
+                        videoEl: this.videoEl,
+                        seekBar: this.controlBar.seekBar,
+                        i18n: this.i18n,
+                        log: (entry) => this.log.add({ source: 'player', ...entry }),
+                    },
+                    o!
+                )
+        );
+    }
+
+    /** PiP butonu: Document PiP açıksa kapatır, kullanılabiliyorsa açar; işlemediyse false (normal PiP). */
+    private toggleDocPip(): boolean {
+        const pip = this.docPip;
+        if (pip?.active) {
+            pip.close();
+            return true;
+        }
+        if (!pip || !this.docPipOptions || this.isAdPlaying()) return false;
+        if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => {});
+        void pip.open(this.docPipOptions).catch((err: unknown) => {
+            this.log.add({ source: 'player', message: `Document Picture-in-Picture could not open: ${String(err)}` });
+            void this.videoEl.requestPictureInPicture?.().catch(() => {});
+        });
+        return true;
+    }
+
+    /** Document PiP açıldı / kapandı. */
+    private onDocPipChange(active: boolean, win: Window | null): void {
+        this.toggleAttribute('data-doc-pip', active);
+        this.controlBar.setDocPip(this.docPipOptions !== null, active);
+        // Ayarlar menüsü PiP penceresinde de dışarı tıklayınca kapansın.
+        win?.document.addEventListener('click', this.controlBar.settingsMenu.onDocumentClick, true);
+        this.dispatchEvent(new CustomEvent('hp:pip', { detail: { state: active ? 'enter' : 'exit', mode: 'document' } }));
+    }
+
+    /** PiP penceresindeki kısayol tuşları player'a gider (tam ekran hariç). */
+    private forwardPipKey(e: KeyboardEvent): boolean {
+        if (e.key === 'f' || e.key === 'F') return false;
+        const copy = new KeyboardEvent('keydown', {
+            key: e.key,
+            code: e.code,
+            shiftKey: e.shiftKey,
+            ctrlKey: e.ctrlKey,
+            altKey: e.altKey,
+            metaKey: e.metaKey,
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+        });
+        this.dispatchEvent(copy);
+        return copy.defaultPrevented;
+    }
+
+    /** Picture-in-Picture'ı aç / kapat — `documentPip` açıksa ve destekleniyorsa Document PiP, değilse normal PiP. */
+    togglePip(): void {
+        if (this.toggleDocPip()) return;
+        if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => {});
+        else void this.videoEl.requestPictureInPicture?.().catch(() => {});
+    }
+
+    /** Transkript panelini aç / kapat (`force` verilmezse tersine çevirir). `options.transcript` gerekir. */
+    toggleTranscript(force?: boolean): void {
+        this.transcript.instance?.setOpen(force ?? !this.transcript.instance.isOpen);
+    }
+
+    /** Yayında birden fazla ses izi varsa ayarlarda "Ses" alt menüsü (HLS alternatif ses / Safari audioTracks). */
+    private readonly onStreamAudioTracks = (tracks: StreamAudioTrack[], active: number): void => {
+        this.streamAudio = { tracks, active };
+        const menu = this.controlBar.settingsMenu;
+        const taken = new Set<string>();
+        // Betimleme izi adında belirtilmemişse "(sesli betimleme)" eklenir.
+        const named = (t: StreamAudioTrack): string => {
+            const base = streamTrackLabel(t.label, t.lang, this.localeCode);
+            return t.description && !/betimleme|description|\bAD\b/i.test(base) ? `${base} (${this.i18n.audioDescriptionTag})` : base;
+        };
+        const labels = new Map(tracks.map((t) => [t.index, uniqueLabel(named(t), String(t.index + 1), taken)]));
+        this.audioDescription.instance?.onStreamTracks();
+        if (tracks.length <= 1) {
+            menu.unregisterSubmenu(STREAM_AUDIO_SUBMENU_KEY);
+            return;
+        }
+        menu.registerSubmenu({
+            key: STREAM_AUDIO_SUBMENU_KEY,
+            title: this.i18n.audioTrack,
+            getValueLabel: () => labels.get(active) ?? '',
+            getItems: () => tracks.map((t) => ({ label: labels.get(t.index)!, active: t.index === active, onSelect: () => this.sourceManager.setAudioTrack(t.index) })),
+        });
+    };
+
+    /** Playlist panelinin monte edileceği, .video-area'nın ALTINDAKİ (shadow root içi) kapsayıcı — ilk ihtiyaçta oluşturulur. */
+    private panelContainer: HTMLDivElement | null = null;
+    private getOrCreatePanelContainer(): HTMLDivElement {
+        if (!this.panelContainer) {
+            this.panelContainer = document.createElement('div');
+            this.root.appendChild(this.panelContainer);
+        }
+        return this.panelContainer;
+    }
+
+    // ── Kalite kilidi (ödüllü reklam) ─────────────────────────────────────
+
+    /** Kilitli kalite var mı (ödüllü reklam butonu yalnızca o zaman görünür) ve en yükseğinin etiketi. */
+    lockedQualityLabel(): string | null {
+        return this.source.lockedLabel();
+    }
+
+    private async applyRewardedUnlock(options: HopePlayerOptions): Promise<void> {
+        const opts = options.rewardedUnlock;
+        if (!opts && this.rewardedUnlock.instance) {
+            this.rewardedUnlock.destroy();
+            this.qualityGate = null;
+            this.source.refreshGate(false);
+            return;
+        }
+        await this.rewardedUnlock.persistent(
+            !!opts,
+            () => import('./plugins/rewarded'),
+            ({ installRewardedUnlock }) =>
+                installRewardedUnlock(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        overlayEl: this.videoArea,
+                        chromeEl: this.chromeEl,
+                        i18n: this.i18n,
+                        log: (entry) => this.log.add({ source: 'ads', ...entry }),
+                        play: () => void this.play().catch(() => {}),
+                        exitFullscreen: () => {
+                            if (this.fullscreen.active) this.fullscreen.exit();
+                        },
+                        lockedQualityLabel: () => this.lockedQualityLabel(),
+                        // Kalite dosyası değil içerik: aynı videonun 240p ↔ 720p geçişi (ya da HLS → MP4 yedeği) kilidi kapatmasın.
+                        contentKey: () => this.source.contentKey(),
+                        onLockChange: (upgrade) => this.source.refreshGate(upgrade),
+                    },
+                    opts!
+                ),
+            (f) => f.update(opts!)
+        );
+        this.qualityGate = this.rewardedUnlock.instance;
+    }
+
+    private async applyCast(options: HopePlayerOptions): Promise<void> {
+        const opts = options.cast;
+        await this.castController.persistent(
+            !!(opts?.chromecast || opts?.airplay || opts?.remotePlayback),
+            () => import('./plugins/cast'),
+            ({ installCast }) =>
+                installCast(
+                    {
+                        hostEl: this,
+                        videoEl: this.videoEl,
+                        overlayEl: this.videoArea,
+                        i18n: this.i18n,
+                        log: (entry) => this.log.add({ source: 'player', ...entry }),
+                        addButton: (label, icon, onClick) => this.controlBar.addButton(label, icon, onClick, 'cast'),
+                        getMedia: () => this.castMedia(),
+                        isAdPlaying: () => this.isAdPlaying(),
+                        isMse: () => this.sourceManager.engine.engine === 'hls.js' || this.sourceManager.engine.engine === 'dash.js',
+                        contentKey: () => this.source.contentKey(),
+                        onRemoteChange: (remote) => {
+                            this.casting = remote;
+                            this.ads.setRemote(remote);
+                        },
+                    },
+                    opts!
+                ),
+            (f) => f.update(opts!)
+        );
+    }
+
+    /** TV'ye gönderilecek içerik: o an çalan kaynak (ya da `cast.source`), başlık / kapak, altyazılar, reklam tag'leri. */
+    private castMedia(): CastMedia | null {
+        const o = this._options;
+        const c = o.cast ?? {};
+        const currentSrc = this.sourceManager.currentSrc;
+        if (!currentSrc) return null;
+        const currentType = this.source.find(currentSrc)?.type;
+        const picked = typeof c.source === 'function' ? c.source({ src: currentSrc, type: currentType }) : (c.source ?? { src: currentSrc, type: currentType });
+        const source = typeof picked === 'string' ? { src: picked, type: undefined } : picked;
+        const abs = (u: string): string => new URL(u, document.baseURI).href;
+        const format = sourceFormat({ src: source.src, type: source.type, label: '' });
+        const audio = typeof o.audio === 'object' ? o.audio : null;
+        const image = c.metadata?.image ?? audio?.cover ?? o.poster;
+        return {
+            src: abs(source.src),
+            contentType: source.type || CAST_MIME[format] || 'video/mp4',
+            live: this.videoEl.duration === Infinity,
+            title: c.metadata?.title ?? audio?.title,
+            subtitle: c.metadata?.subtitle ?? audio?.artist,
+            image: image ? abs(image) : undefined,
+            music: !!o.audio,
+            subtitles: (o.subtitles ?? []).map((s) => ({ src: abs(s.src), label: s.label, lang: s.srclang, default: s.default })),
+            // Tag'ler Cast parçasında üretilir (castAds.ts) — VAST yardımcıları ana pakete girmesin.
+            ads: { cast: c.ads, options: typeof o.ads === 'object' ? o.ads : null },
+        };
+    }
+
+    /** Canlı yayında hedef uç: hls.js'in canlı konumu ya da seekable sonu. */
+    private liveEdgeTarget(): number | null {
+        const sync = this.sourceManager.hlsInstance?.liveSyncPosition;
+        if (sync != null && Number.isFinite(sync)) return sync;
+        const { seekable, buffered } = this.videoEl;
+        if (seekable.length) return Math.max(0, seekable.end(seekable.length - 1) - 1);
+        if (buffered.length) return Math.max(0, buffered.end(buffered.length - 1) - 1);
+        return null;
+    }
+
+    /** Canlı yayında izleyici canlı uçta mı (CANLI rozetinin kırmızı olduğu durum). */
+    private isAtLiveEdge(): boolean {
+        if (this.videoEl.duration !== Infinity) return false;
+        const target = this.liveEdgeTarget();
+        return target !== null && target - this.videoEl.currentTime <= LIVE_EDGE_TOLERANCE_SEC;
+    }
+
+    private seekToLiveEdge(): void {
+        const target = this.liveEdgeTarget();
+        if (target !== null && this.videoEl.duration === Infinity) this.videoEl.currentTime = target;
+    }
+
+    /**
+     * Çalınacak kaynak listesi: seçili dublaj dilinin `sources` / `src`'si; dil kendi kaynağını vermiyorsa (eski kullanımda
+     * varsayılan dil) `sources` / `src`; o da yoksa çoklu kameranın başlangıç kamerası.
+     */
+    private playbackSources(o: HopePlayerOptions): HopeSourceOption[] {
+        const auto = this.i18n.autoQuality;
+        const mv = o.multiview?.sources?.length ? (o.multiview.sources.find((c) => c.id === o.multiview!.start) ?? o.multiview.sources[0]!) : null;
+        const own: HopeSourceOption[] = o.sources?.length ? o.sources : o.src ? [{ src: o.src, label: auto }] : mv ? [{ src: mv.src, type: mv.type, label: auto }] : [];
+        const tracks = o.dubbing?.tracks;
+        if (!tracks?.length) return own;
+        const def = Math.max(0, tracks.findIndex((t) => t.default));
+        const index = this.dubbingIndex ?? def;
+        const t = tracks[index];
+        if (t?.sources?.length) return t.sources;
+        if (!t?.src || (index === def && own.length)) return own;
+        return [{ src: t.src, type: t.type, label: auto }];
+    }
+
+    /** Dublaj dili seçildi: o dilin kaynakları yüklenir; konum, oynatma, biçim (MP4'e düşüldüyse MP4) ve kalite korunur. */
+    private async selectDubbing(index: number): Promise<void> {
+        this.dubbingIndex = index;
+        await this.source.switchList(this.playbackSources(this.playOptions), this.playOptions.sourcePriority);
+        const t = this.playOptions.dubbing?.tracks[index];
+        this.dispatchEvent(new CustomEvent('hp:dubbing', { detail: { index, label: t?.label, srclang: t?.srclang } }));
+    }
+
+    /** Dil değişince (ya da dil dosyası inince) tüm görünür metinler + yazı yönü. */
+    private refreshAllLabels(): void {
+        this.root.querySelector('.hp-root')?.setAttribute('dir', isRtl(this.i18n.lang) ? 'rtl' : 'ltr');
+        this.centerPlay.setLabel(this.i18n.play);
+        this.a11y.syncLabel();
+        this.controlBar.refreshLabels();
+        // Menüye yazılmış "Kapalı" / "Otomatik" yeni dilde yeniden yazılsın (dil dosyası sonradan inebilir).
+        this.captions.refreshLabels();
+        this.source.refreshLabels();
+        this.captionRenderer.refreshLabels(this.i18n);
+        this.errorScreen.refreshLabels();
+        this.countdownScreen?.refreshLabels();
+        this.ageGate?.refreshLabels();
+        this.geoChecker?.refreshLabels();
+        this.reconnect?.refreshLabels();
+        this.engagement?.refreshLabels();
+        this.pluginHost?.refreshLabels();
+        this.onStreamAudioTracks(this.streamAudio.tracks, this.streamAudio.active);
+        this.statsPanel?.refreshLabels();
+        this.debugPanel?.refreshLabels();
+        this.audioStage?.refreshLabels();
+        this.features.refreshLabels();
+    }
+
+    /** Çift dokunma hareketleri: options.tapGestures; verilmediyse mobil düzende ±10 sn (sarma butonları gizli). */
+    private tapSync: Promise<void> = Promise.resolve();
+    private syncTapGestures(): Promise<void> {
+        // Seçenek uygulaması ve düzen değişimi aynı anda çağırabilir — sırayla, iki kez kurulmasın.
+        this.tapSync = this.tapSync.then(() => this.applyTapGestures()).catch(() => {});
+        return this.tapSync;
+    }
+    private async applyTapGestures(): Promise<void> {
+        const o = this._options;
+        const want = o.tapGestures ?? this.controlBar.isMobileLayout;
+        const gestures = want === true ? (await import('./plugins/tap-gestures')).DEFAULT_TAP_GESTURES : want || [];
+        if (gestures.length && !this.tapGestures) {
+            const { installTapGestures } = await import('./plugins/tap-gestures');
+            this.tapGestures = installTapGestures(
+                {
+                    areaEl: this.videoArea,
+                    seekBy: (delta) => {
+                        if (this.controlBar.seekBar.el.style.pointerEvents === 'none') return; // DAI reklam arası
+                        seekBy(this.videoEl, delta);
+                        this.seekFeedback.show(delta);
+                        // Çift dokunuşla sarma: kısa titreşim (Android).
+                        haptic();
+                    },
+                    togglePlay: () => (this.videoEl.paused ? void this.videoEl.play().catch(() => {}) : this.videoEl.pause()),
+                    toggleFullscreen: () => this.fullscreen.toggle(),
+                    toggleMute: () => {
+                        this.videoEl.muted = !this.videoEl.muted;
+                    },
+                },
+                []
+            );
+        }
+        this.tapGestures?.setGestures(gestures);
+        // Mobil varsayılanında tek dokunuş yalnızca kontrolleri açar / kapar — beklemeden uygulanır.
+        if (this.tapGestures) this.tapGestures.immediateSingle = o.tapGestures === undefined && o.tapToPlay !== true;
+    }
+
+    private syncShortcuts(): void {
+        const k = (a: Parameters<KeyboardController['keysFor']>[0]): string[] => this.keyboard.keysFor(a);
+        this.controlBar.setShortcuts({ play: k('togglePlay'), captions: k('toggleCaptions'), pip: k('togglePip'), fullscreen: k('toggleFullscreen'), mute: k('toggleMute') });
+    }
+
+    /** HLS yayınının bildirdiği bölüm dosyası (kaynak değişince sıfırlanır). */
+    private streamChapters: string | null = null;
+    /** Seek bar bölümleri: options.segments; yoksa options.chapters ya da yayının bölüm dosyası. */
+    private async syncSegments(): Promise<void> {
+        const o = this._options;
+        const ctx = { videoEl: this.videoEl, seekBar: this.controlBar.seekBar };
+        const items = o.segments;
+        if (items?.length) return this.segments.keyed(`o${JSON.stringify(items)}`, () => import('./plugins/segments'), (m) => m.installSegments(ctx, items));
+        const src = o.chapters === false ? null : (o.chapters ?? this.streamChapters);
+        const lang = this.i18n.lang;
+        // Dosya inerken başlatma beklemez; bu arada kaynak değişirse slot sonucu atar.
+        this.segments
+            .keyed(
+                src ? `c${src}` : '',
+                async () => {
+                    const m = await import('./plugins/segments');
+                    return { m, list: await m.loadChapters(src!, lang) };
+                },
+                // Boş dosya: bölüm yok (ama aynı dosya tekrar indirilmesin).
+                ({ m, list }) => (list.length ? m.installSegments(ctx, list) : { destroy() {} })
+            )
+            .catch((e: Error) => this.log.add({ source: 'player', message: `Chapters could not be loaded: ${e.message}`, details: { src: src ?? undefined } }));
+    }
+
+    // ── Oynatma durumuna göre merkez buton + otomatik gizlenme ──
+
+    private readonly onPlay = (): void => {
+        // Sürükleme bitince kaldığı yerden devam: izleyicinin oynatması değil (hp:play yok).
+        if (this.hasAttribute('data-scrubbing')) return;
+        // Oynat'a tıklayıp fareyi kıpırdatmayan kullanıcı için de imleç sayacı başlasın.
+        if (this.matches(':hover')) this.chrome.scheduleCursorHide();
+        if (!this.chrome.blocked) {
+            this.centerPlay.setShown(false);
+            this.chrome.scheduleAutoHide();
+            if (this.recentUserInput()) this.centerPlay.flash();
+        }
+        this.dispatchEvent(new CustomEvent('hp:play'));
+    };
+
+    private readonly onPause = (): void => {
+        // İlerleme çubuğu sürüklenirken video durur: izleyicinin duraklatması değil (hp:pause, büyük oynat butonu yok).
+        if (this.hasAttribute('data-scrubbing')) return;
+        // Oynarken kurulan gizleme zamanlayıcısını iptal et — yoksa duraklatınca kontroller birazdan kayboluyordu.
+        this.chrome.cancelAutoHide();
+        this.chrome.showCursor();
+        if (!this.chrome.blocked) {
+            this.centerPlay.setShown(true, this.recentUserInput());
+            this.chrome.show();
+        }
+        this.dispatchEvent(new CustomEvent('hp:pause'));
+    };
+
+    private readonly onEnded = (): void => {
+        this.dispatchEvent(new CustomEvent('hp:ended'));
+    };
+
+    private lastRate = 1;
+    private readonly onRateChange = (): void => {
+        const v = this.videoEl;
+        if (v.playbackRate === this.lastRate) return;
+        this.lastRate = v.playbackRate;
+        this.dispatchEvent(new CustomEvent('hp:ratechange', { detail: { rate: v.playbackRate } }));
+    };
+
+    private readonly onPointerDownFocus = (): void => {
+        // preventScroll: player ekrana tam sığmıyorken focus() sayfayı kaydırıyordu — basılan butonun altından
+        // kayan sayfa yüzünden bırakma başka bir kontrole (ör. seek bar) düşüyor, tıklama kayboluyordu.
+        this.focus({ preventScroll: true });
+        // AdDisplayContainer.initialize() bir kullanıcı jestinde çağrılmalı (IMA) — player'a ilk dokunuşta.
+        this.ads.ima?.initializeDisplayContainerOnce();
+    };
+
+    /**
+     * Plugin (ads/countdown/geo) chrome'u kendi key'iyle gizler; unblockChrome aynı key'le açar.
+     * 'reduced' (ads): yalnızca oynat/duraklat + ses kalır. Merkez buton her modda gizli.
+     */
+    blockChrome(key: string, mode: 'hidden' | 'reduced' = 'hidden'): void {
+        this.chrome.block(key, mode);
+    }
+
+    /** Bloklayan plugin işini bitirince çağırır — başka bir blocker hâlâ aktifse chrome açılmaz. */
+    unblockChrome(key: string): void {
+        this.chrome.unblock(key);
+    }
+
+    /** DAI reklam arası boyunca kullanıcı reklamın İÇİNE seek edemesin diye (sunucu taraflı eklenen reklamlar seekable aralığın parçası). */
+    disableSeeking(): void {
+        this.controlBar.setSeekingEnabled(false);
+        this.controlBar.seekBar.el.style.pointerEvents = 'none';
+        this.controlBar.seekBar.el.style.opacity = '0.5';
+    }
+
+    enableSeeking(): void {
+        this.controlBar.setSeekingEnabled(true);
+        this.controlBar.seekBar.el.style.pointerEvents = '';
+        this.controlBar.seekBar.el.style.opacity = '';
+    }
+
+    /** options.audio: sahneyi kurar, günceller (konum / boyut / devir canlı değişebilir) ya da kaldırır. */
+    private async applyAudioMode(options: HopePlayerOptions): Promise<void> {
+        const audio = options.audio ? (options.audio === true ? {} : options.audio) : null;
+        this.audioMode = !!audio;
+        this.toggleAttribute('data-audio', !!audio);
+        this.a11y.syncLabel();
+        this.controlBar.setAudioMode(!!audio);
+        this.toggleAttribute('data-audio-compact', audio?.layout === 'compact');
+        if (!audio) {
+            this.controlBar.setAudioBar(null);
+            this.audioStage?.destroy();
+            this.audioStage = null;
+            return;
+        }
+        // Ses modunda kontroller hiç gizlenmez.
+        this.chrome.cancelAutoHide();
+        if (!this.chrome.blocked) this.chrome.show();
+        if (!this.audioStage) {
+            const { installAudioStage } = await import('./plugins/audio');
+            if (!this.audioMode) return; // import sırasında ses modu kapatıldı
+            this.audioStage ??= installAudioStage(
+                {
+                    videoEl: this.videoEl,
+                    layerEl: this.root.querySelector<HTMLDivElement>('.media-layer')!,
+                    poster: () => this._options.poster ?? this.getAttribute('poster') ?? undefined,
+                    togglePlay: () => (this.videoEl.paused ? void this.play().catch(() => {}) : this.videoEl.pause()),
+                    play: () => void this.play().catch(() => {}),
+                    i18n: this.i18n,
+                    setBarMeta: (meta) => this.controlBar.setAudioBar(meta),
+                },
+                audio
+            );
+        } else {
+            this.audioStage.update(audio);
+        }
+    }
+
+    /** Preroll beklemesi başladı / bitti: halka döner, toolbar görünür kalır, oynat butonu "duraklat" görünür. */
+    private onPrerollWaitChange(waiting: boolean): void {
+        this.controlBar.setPendingPlay(waiting);
+        this.controlBar.setLoading('preroll', waiting);
+        if (this.chrome.blocked) return;
+        // Bekleme sırasında merkez "oynat" butonu görünmesin (video teknik olarak duraklatılmış durumda).
+        const showCenter = !waiting && this.videoEl.paused;
+        this.centerPlay.setShown(showCenter);
+    }
+}
